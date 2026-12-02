@@ -15,6 +15,10 @@ Download `rackware-rmm-gcp-poc-<version>.zip` from the release `rmm-<version>` a
 ```bash
 gh release download rmm-7.7.6.5 -R rodolfo-rackware/rackware-poc-gcp
 ```
+Or let the customer download it in Cloud Shell (no upload, no sign-in; replace the version in 3 places):
+```bash
+curl -fLO https://github.com/rodolfo-rackware/rackware-poc-gcp/releases/download/rmm-7.7.6.5/rackware-rmm-gcp-poc-7.7.6.5.zip && unzip -o rackware-rmm-gcp-poc-7.7.6.5.zip -d rackware-rmm && cd rackware-rmm && bash deploy.sh
+```
 
 ## New RackWare version
 ```bash
