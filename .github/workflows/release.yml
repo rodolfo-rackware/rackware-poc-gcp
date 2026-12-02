@@ -46,16 +46,31 @@ jobs:
           REL: ${{ steps.name.outputs.release }}
           TITLE: ${{ steps.name.outputs.title }}
         run: |
-          notes="Send $ZIP to the customer with the Quick Start guide. Built from $GITHUB_REF_NAME at ${GITHUB_SHA:0:7}.
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$REL/$ZIP"
+          fence='```'
+          cat > notes.md <<EOF
+          ## Option 1 (recommended): download directly in Google Cloud Shell
+          Paste into Cloud Shell and press Enter. It downloads this package, unpacks it into ~/rackware-rmm and starts the setup wizard:
 
-          In Google Cloud Shell, after uploading the zip:
+          ${fence}bash
+          cd ~ && curl -fLO $url && unzip -o $ZIP -d rackware-rmm && cd rackware-rmm && bash deploy.sh
+          ${fence}
 
-          \`\`\`bash
+          ## Option 2: download the zip and upload it to Cloud Shell
+          1. Download **$ZIP** from the Assets below (or send it to the customer by email).
+          2. In Cloud Shell: **More** (three dots) > **Upload** > choose the zip.
+          3. Run:
+
+          ${fence}bash
           cd ~ && unzip -o 'rackware-rmm-gcp-poc*.zip' -d rackware-rmm && cd rackware-rmm && bash deploy.sh
-          \`\`\`"
+          ${fence}
+
+          Built from \`$GITHUB_REF_NAME\` at ${GITHUB_SHA:0:7}. Step-by-step: RackWare RMM POC on Google Cloud - Quick Start (section 2).
+          EOF
+          cat notes.md
           if [ "$GITHUB_REF_TYPE" = branch ]; then
             gh release delete "$REL" -y --cleanup-tag 2>/dev/null || true
-            gh release create "$REL" "$ZIP" --target "$GITHUB_SHA" --title "$TITLE" --notes "$notes" --latest=false
+            gh release create "$REL" "$ZIP" --target "$GITHUB_SHA" --title "$TITLE" --notes-file notes.md --latest=false
           else
-            gh release create "$REL" "$ZIP" --title "$TITLE" --notes "$notes"
+            gh release create "$REL" "$ZIP" --title "$TITLE" --notes-file notes.md
           fi
