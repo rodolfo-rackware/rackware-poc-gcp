@@ -280,10 +280,12 @@ apply() {
   local project t try from
   [ -f terraform.tfvars ] || die "terraform.tfvars not found. Run: bash deploy.sh   (wizard)  or copy terraform.tfvars.example"
   project="$(tfvar project_id)"; [ -n "$project" ] || die "project_id is missing in terraform.tfvars"
-  grep -qE '^installer_url *= *"(ftp|https?)://' terraform.tfvars || die "The RackWare download link (installer_url) is missing in terraform.tfvars.
+  cat terraform.tfvars release.auto.tfvars user.auto.tfvars 2>/dev/null | grep -qE '^installer_url *= *"(ftp|https?)://' \
+    || die "The RackWare download link (installer_url) is missing in terraform.tfvars.
   Run the wizard (rm terraform.tfvars; bash deploy.sh), or add the line from terraform.tfvars.example
   with the link from RackWare's email."
   chmod 600 terraform.tfvars
+  [ ! -f user.auto.tfvars ] || chmod 600 user.auto.tfvars
   echo
   say "Checking the Google Cloud APIs (enabling missing ones takes about a minute)"
   # shellcheck disable=SC2086

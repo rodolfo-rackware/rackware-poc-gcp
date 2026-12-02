@@ -498,8 +498,9 @@ def step_welcome():
     ui.step = "Welcome"
     ok = ui.yesno(
         "This wizard prepares a RackWare RMM (Management Module) for a Proof of Concept in your\n"
-        "Google Cloud organization. Have the RackWare download link from RackWare's email ready.\n"
-        "You will choose:\n\n"
+        "Google Cloud organization." + ("" if tfvars_installer_url(RELEASE) else
+                                         " Have the RackWare download link from RackWare's email ready.") +
+        "\nYou will choose:\n\n"
         "   1. the project for the RMM\n   2. the network / subnet (your own or a Shared VPC)\n"
         "   3. the VM size and zone\n   4. how you reach the RMM (public IP or private)\n"
         "   5. the projects where RackWare may create target VMs (auto-provisioning)\n\n"
@@ -524,12 +525,13 @@ def step_licenses():
     S["accept_eula"] = True
 
 
-def saved_installer_url():
-    """Link from RW_INSTALLER_URL or from an earlier run of the wizard (terraform.tfvars)."""
-    if os.environ.get("RW_INSTALLER_URL"):
-        return os.environ["RW_INSTALLER_URL"].strip()
+RELEASE = os.path.join(HERE, "release.auto.tfvars")
+OVERRIDE = os.path.join(HERE, "user.auto.tfvars")
+
+
+def tfvars_installer_url(path):
     try:
-        with open(TFVARS) as f:
+        with open(path) as f:
             for line in f:
                 m = re.match(r'\s*installer_url\s*=\s*(".*")\s*$', line)
                 if m:
@@ -537,6 +539,13 @@ def saved_installer_url():
     except (OSError, ValueError):
         pass
     return ""
+
+
+def saved_installer_url():
+    """Link from RW_INSTALLER_URL or from an earlier run of the wizard (terraform.tfvars)."""
+    if os.environ.get("RW_INSTALLER_URL"):
+        return os.environ["RW_INSTALLER_URL"].strip()
+    return tfvars_installer_url(TFVARS)
 
 
 CURL_ERRORS = {6: "the server name could not be found", 7: "the server did not answer",
@@ -565,7 +574,17 @@ def installer_name(url):
 
 def step_download():
     ui.step = "RackWare software"
-    url = S.get("installer_url") or saved_installer_url()
+    packaged = tfvars_installer_url(RELEASE)     # version packages carry the link in release.auto.tfvars
+    if packaged and S.get("installer_url") in (None, packaged):
+        ui.info(f"Checking the RackWare download ({installer_name(packaged)}) ...")
+        err = check_installer_url(packaged)
+        if not err or ui.yesno(f"The RackWare download included in this package could not be checked:\n\n"
+                               f"   {err}\n\nContinue with it anyway? (Choose 'Other link' to paste a link "
+                               f"from your RackWare contact instead.)", yes="Continue", no="Other link"):
+            S["installer_url"] = packaged
+            return
+    url = S.get("installer_url") if S.get("installer_url") != packaged else ""
+    url = url or saved_installer_url()
     while True:
         u = ui.input("Paste the RackWare download link that RackWare sent you. It starts with ftp://\n"
                      "and ends with .sh, for example:\n\n"
@@ -1058,8 +1077,19 @@ def write_outputs():
         ("create_firewall", S["create_firewall"]), ("create_nat", S.get("create_nat", False)),
         ("create_autoprovision_sa", bool(S["ap_projects"])), ("autoprovision_projects", S["ap_projects"]),
         ("network_user_project", S.get("network_user") or ""), ("accept_eula", True),
-        ("installer_url", S["installer_url"]),
     ]
+    packaged = tfvars_installer_url(RELEASE)
+    if not packaged:
+        vals.append(("installer_url", S["installer_url"]))
+    # Terraform reads *.auto.tfvars after terraform.tfvars, in name order: another link than the packaged
+    # one must go to a file named after release.auto.tfvars to win.
+    if packaged and S["installer_url"] != packaged:
+        fd = os.open(OVERRIDE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("# Written by the setup wizard: RackWare download link used instead of the one in "
+                    "release.auto.tfvars.\n" f"installer_url = {hcl(S['installer_url'])}\n")
+    elif os.path.exists(OVERRIDE):
+        os.unlink(OVERRIDE)
     w = max(len(k) for k, _ in vals)
     fd = os.open(TFVARS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.chmod(TFVARS, 0o600)                 # holds the RackWare download password

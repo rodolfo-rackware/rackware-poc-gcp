@@ -1,5 +1,6 @@
 # Files created when the package runs - never commit them (terraform.tfvars holds the RackWare download password)
 terraform.tfvars
+user.auto.tfvars
 *.tfstate
 *.tfstate.*
 .terraform/

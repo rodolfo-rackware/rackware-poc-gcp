@@ -1,34 +1,61 @@
-# Push a tag vX.Y.Z -> builds rackware-rmm-gcp-poc.zip from the tagged files and publishes it as a Release.
-# Customers download https://github.com/<owner>/<repo>/releases/latest/download/rackware-rmm-gcp-poc.zip
+# Builds the customer zip and publishes it as a GitHub Release.
+#  - Version branch (named like 7.7.6.5): rackware-rmm-gcp-poc-<branch>.zip with that version's download
+#    link inside, in the release "rmm-<branch>" (replaced on every push to the branch).
+#  - Tag vX.Y.Z on main: rackware-rmm-gcp-poc.zip without a link (the wizard asks for it).
+# See MAINTAINERS.md. Files marked export-ignore in .gitattributes are not in the zip.
 name: release
 on:
   push:
+    branches: ['[0-9]*.[0-9]*']
     tags: ['v*']
+  workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   package:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build the package
-        run: git archive --format=zip -o rackware-rmm-gcp-poc.zip HEAD
-      - name: Make sure no download password is inside
+      - name: Name the package
+        id: name
         run: |
-          if unzip -p rackware-rmm-gcp-poc.zip | grep -E 'ftp://[^:/@ ]+:[^@ ]+@' | grep -vE 'USER:PASS|<user>:<password>'; then
-            echo "::error::The package contains a download link with a password"; exit 1
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "zip=rackware-rmm-gcp-poc.zip" >> "$GITHUB_OUTPUT"
+            echo "release=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "title=RackWare RMM GCP POC $GITHUB_REF_NAME (asks for the download link)" >> "$GITHUB_OUTPUT"
+          else
+            v="$GITHUB_REF_NAME"
+            url="$(sed -n 's/^installer_url *= *"\(.*\)"/\1/p' release.auto.tfvars)"
+            [ -n "$url" ] || { echo "::error::release.auto.tfvars on branch $v has no installer_url"; exit 1; }
+            case "$(basename "$url")" in *"$v"*) ;; *) echo "::error::installer_url does not point to version $v: $(basename "$url")"; exit 1 ;; esac
+            echo "zip=rackware-rmm-gcp-poc-$v.zip" >> "$GITHUB_OUTPUT"
+            echo "release=rmm-$v" >> "$GITHUB_OUTPUT"
+            echo "title=RackWare RMM $v - GCP POC package" >> "$GITHUB_OUTPUT"
           fi
-          unzip -l rackware-rmm-gcp-poc.zip
+      - name: Build the package
+        run: |
+          git archive --format=zip -o "${{ steps.name.outputs.zip }}" HEAD
+          unzip -l "${{ steps.name.outputs.zip }}"
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          ZIP: ${{ steps.name.outputs.zip }}
+          REL: ${{ steps.name.outputs.release }}
+          TITLE: ${{ steps.name.outputs.title }}
         run: |
-          gh release create "$GITHUB_REF_NAME" rackware-rmm-gcp-poc.zip \
-            --title "RackWare RMM GCP POC $GITHUB_REF_NAME" \
-            --notes "In Google Cloud Shell, run:
+          notes="Send $ZIP to the customer with the Quick Start guide. Built from $GITHUB_REF_NAME at ${GITHUB_SHA:0:7}.
+
+          In Google Cloud Shell, after uploading the zip:
 
           \`\`\`bash
-          curl -fLO https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/rackware-rmm-gcp-poc.zip && unzip -o rackware-rmm-gcp-poc.zip -d rackware-rmm && cd rackware-rmm && bash deploy.sh
-          \`\`\`
-
-          Have the RackWare download link from your RackWare contact ready: the wizard asks for it. See README.md for details."
+          unzip -o 'rackware-rmm-gcp-poc*.zip' -d rackware-rmm && cd rackware-rmm && bash deploy.sh
+          \`\`\`"
+          if [ "$GITHUB_REF_TYPE" = branch ]; then
+            gh release delete "$REL" -y --cleanup-tag 2>/dev/null || true
+            gh release create "$REL" "$ZIP" --target "$GITHUB_SHA" --title "$TITLE" --notes "$notes" --latest=false
+          else
+            gh release create "$REL" "$ZIP" --title "$TITLE" --notes "$notes"
+          fi

@@ -3,25 +3,24 @@
 This package creates a RackWare Management Module (RMM) in your Google Cloud organization and installs the RackWare software on it automatically. A setup wizard shows your real projects, networks and zones, and you pick from the lists.
 
 ## What you need
-- The **RackWare download link** (`ftp://...rackware-v7.7.x-x86_64.sh`) from your RackWare contact. It is not part of this package; the wizard asks for it.
+- The zip from your RackWare contact. Version packages (`rackware-rmm-gcp-poc-<version>.zip`) already include the RackWare software download; with a package that does not, the wizard asks for the download link (`ftp://...rackware-v7.7.x-x86_64.sh`) from your RackWare contact.
 - **Owner** on the project where the RMM will run. The wizard checks this.
 - For a Shared VPC: permission to use the subnet (Compute Network User). If you can't create firewall rules or Cloud NAT in the host project, the wizard writes the request for your network team.
 - About **25 minutes**. Most of it is the automatic install, and you can close the browser meanwhile.
 
 ## Deploy
 1. Open **Google Cloud Shell** (the `>_` icon at the top of the Google Cloud console).
-2. Run:
+2. Upload the zip (Cloud Shell menu ⋮ → **Upload**), then run:
    ```bash
-   curl -fLO https://github.com/rodolfo-rackware/rackware-poc-gcp/releases/latest/download/rackware-rmm-gcp-poc.zip && unzip -o rackware-rmm-gcp-poc.zip -d rackware-rmm && cd rackware-rmm && bash deploy.sh
+   unzip -o 'rackware-rmm-gcp-poc*.zip' -d rackware-rmm && cd rackware-rmm && bash deploy.sh
    ```
-   (Or download the zip from the [latest release](https://github.com/rodolfo-rackware/rackware-poc-gcp/releases/latest) and upload it with the Cloud Shell menu ⋮ → **Upload**.)
    On the first run the script installs Terraform into `.tools/` in this folder (Cloud Shell no longer includes it; downloaded from releases.hashicorp.com and checksum-verified) and the wizard's dialog boxes (whiptail).
 3. Follow the wizard. Use the arrows to move and Enter to choose; Esc or **Back** returns to the previous step. In the text boxes (licenses, summary), press Tab and then Enter to continue.
 
 | Step | You choose | The wizard checks |
 |---|---|---|
 | Licenses | Accept the RackWare EULA and the Microsoft ADK license | – |
-| RackWare software | Paste the download link from RackWare | That the link and its password work |
+| RackWare software | Nothing with a version package; otherwise paste the download link from RackWare | That the download works |
 | 1. Project | Any project you can see, with its folder. A search box appears when you have many projects. | Billing, your permissions, and the org policies that would block the RMM (Shielded VM, trusted images, external IPs, service-account keys, locations) |
 | 2. Network | Your project's own subnets **and** the Shared VPC subnets shared with you | Subnets restricted by policy are hidden |
 | 3. VM | Name, size (4 vCPU/16 GB by default), disk, and zone | Zones that offer that size; name not already used |
