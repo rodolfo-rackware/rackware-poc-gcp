@@ -51,7 +51,7 @@ jobs:
           In Google Cloud Shell, after uploading the zip:
 
           \`\`\`bash
-          unzip -o 'rackware-rmm-gcp-poc*.zip' -d rackware-rmm && cd rackware-rmm && bash deploy.sh
+          cd ~ && unzip -o 'rackware-rmm-gcp-poc*.zip' -d rackware-rmm && cd rackware-rmm && bash deploy.sh
           \`\`\`"
           if [ "$GITHUB_REF_TYPE" = branch ]; then
             gh release delete "$REL" -y --cleanup-tag 2>/dev/null || true
