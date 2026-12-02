@@ -122,7 +122,7 @@ variable "autoprovision_sa_id" {
 
 # ----------------------------------------------------------------- release
 variable "installer_url" {
-  description = "RackWare installer download link, as sent by RackWare (ftp://user:password@ftp.rackwareinc.com/.../rackware-v7.7.x-x86_64.sh). The wizard asks for it."
+  description = "RackWare installer download link, as sent by RackWare (ftp://<user>:<password>@ftp.rackwareinc.com/.../rackware-v7.7.x-x86_64.sh). The wizard asks for it."
   type        = string
   sensitive   = true
 }
