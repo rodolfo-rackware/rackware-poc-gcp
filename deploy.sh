@@ -106,7 +106,7 @@ case "${1:-deploy}" in deploy|plan|apply|status|info|ssh|destroy) check_auth; en
 
 tfo() { terraform output -raw "$1" 2>/dev/null || true; }
 have_state() { [ -f terraform.tfstate ] && [ -n "$(tfo instance_name)" ]; }
-tfvar() { sed -n "s/^$1 *= *\"\(.*\)\"/\1/p" terraform.tfvars 2>/dev/null | head -1; }
+tfvar() { sed -n "s/^$1 *= *\"\(.*\)\"/\1/p;T;q" terraform.tfvars 2>/dev/null || true; }
 
 guest_attr() {
   gcloud compute instances get-guest-attributes "$(tfo instance_name)" --zone="$(tfo zone)" \
@@ -194,7 +194,7 @@ create_sa_key() {
   local sa secret tmp
   sa="$(tfo autoprovision_sa_email)"; secret="$(tfo autoprovision_key_secret)"
   [ -n "$sa" ] || return 0
-  if gcloud secrets versions list "$secret" --project="$(tfo project_id)" --filter='state=ENABLED' --format='value(name)' 2>/dev/null | grep -q .; then
+  if [ -n "$(gcloud secrets versions list "$secret" --project="$(tfo project_id)" --filter='state=ENABLED' --format='value(name)' 2>/dev/null || true)" ]; then
     ok "Auto-provisioning key already stored"; return 0
   fi
   tmp="$(mktemp -d)"; chmod 700 "$tmp"
@@ -260,7 +260,7 @@ explain_disabled_api() {
   api_help "$p" "$api"
 }
 
-tflist() { sed -n "s/^$1 *= *\[\(.*\)\]/\1/p" terraform.tfvars 2>/dev/null | head -1 | tr -d '" ' | tr ',' ' '; }
+tflist() { { sed -n "s/^$1 *= *\[\(.*\)\]/\1/p;T;q" terraform.tfvars 2>/dev/null || true; } | tr -d '" ' | tr ',' ' '; }
 
 run_wizard() {
   local rc=0
@@ -280,7 +280,8 @@ apply() {
   local project t try from
   [ -f terraform.tfvars ] || die "terraform.tfvars not found. Run: bash deploy.sh   (wizard)  or copy terraform.tfvars.example"
   project="$(tfvar project_id)"; [ -n "$project" ] || die "project_id is missing in terraform.tfvars"
-  cat terraform.tfvars release.auto.tfvars user.auto.tfvars 2>/dev/null | grep -qE '^installer_url *= *"(ftp|https?)://' \
+  # -q -s: a match in any file counts even though user.auto.tfvars usually does not exist
+  grep -qsE '^installer_url *= *"(ftp|https?)://' terraform.tfvars release.auto.tfvars user.auto.tfvars \
     || die "The RackWare download link (installer_url) is missing in terraform.tfvars.
   Run the wizard (rm terraform.tfvars; bash deploy.sh), or add the line from terraform.tfvars.example
   with the link from RackWare's email."
@@ -307,7 +308,7 @@ apply() {
   for try in 1 2 3; do
     from=$(( $(wc -l < terraform.log) + 1 ))
     terraform apply -input=false -auto-approve -no-color >>terraform.log 2>&1 && break
-    if [ "$try" -lt 3 ] && tail -n +"$from" terraform.log | grep -qE 'SERVICE_DISABLED|has not been used in project|it is disabled'; then
+    if [ "$try" -lt 3 ] && tail -n +"$from" terraform.log | grep -E 'SERVICE_DISABLED|has not been used in project|it is disabled' >/dev/null; then
       warn "Google Cloud is still switching on an API; retrying in 90 seconds ($try of 2)"
       sleep 90; continue
     fi

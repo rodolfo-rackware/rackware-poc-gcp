@@ -12,7 +12,7 @@ This package creates a RackWare Management Module (RMM) in your Google Cloud org
 1. Open **Google Cloud Shell** (the `>_` icon at the top of the Google Cloud console).
 2. Upload the zip (Cloud Shell menu ⋮ → **Upload**), then run:
    ```bash
-   unzip -o 'rackware-rmm-gcp-poc*.zip' -d rackware-rmm && cd rackware-rmm && bash deploy.sh
+   cd ~ && unzip -o 'rackware-rmm-gcp-poc*.zip' -d rackware-rmm && cd rackware-rmm && bash deploy.sh
    ```
    On the first run the script installs Terraform into `.tools/` in this folder (Cloud Shell no longer includes it; downloaded from releases.hashicorp.com and checksum-verified) and the wizard's dialog boxes (whiptail).
 3. Follow the wizard. Use the arrows to move and Enter to choose; Esc or **Back** returns to the previous step. In the text boxes (licenses, summary), press Tab and then Enter to continue.
