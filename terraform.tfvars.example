@@ -1,0 +1,29 @@
+# Deploy without the wizard: copy to terraform.tfvars, edit, then run:  bash deploy.sh apply
+# Only project_id, accept_eula and installer_url are required; the rest shows the defaults.
+
+project_id    = "my-project"
+accept_eula   = true   # you accept licenses/RackWare_EULA.txt and licenses/Microsoft_ADK_License.txt
+installer_url = "ftp://USER:PASSWORD@ftp.rackwareinc.com/my_releases/rackware-v7.7.6.5-x86_64.sh"   # from RackWare's email
+
+region       = "us-central1"
+zone         = "us-central1-a"
+name         = "rackware-rmm"
+machine_type = "e2-standard-4"
+disk_size_gb = 200
+
+# Own network: name of the network (and subnet path for a custom-mode network).
+network    = "default"
+subnetwork = ""
+# Shared VPC example:
+# network         = "projects/HOST/global/networks/shared-vpc"
+# subnetwork      = "projects/HOST/regions/us-central1/subnetworks/migration-subnet"
+# network_project = "HOST"
+
+public_ip       = true
+admin_cidrs     = []      # e.g. ["203.0.113.10/32"]
+create_firewall = true    # false = your network team creates the rules
+create_nat      = false   # true = create a Cloud NAT (needed when public_ip = false and no other Internet path)
+
+create_autoprovision_sa = true
+autoprovision_projects  = []   # empty = project_id
+network_user_project    = ""   # Shared VPC host for target VMs, if any

@@ -1,0 +1,470 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  install-rmm77.sh - Automated install of RackWare RMM 7.7 on EL8 Linux
+#
+#  Supported OS : Rocky Linux / Oracle Linux / RHEL 8.x (8.10 recommended), x86_64
+#  Run as       : root (or: sudo bash install-rmm77.sh ...)
+#
+#  What it does (each stage is safe to re-run):
+#    1. preflight  - OS, CPU/RAM, disk, Secure Boot, Internet and DNS checks
+#    2. prep       - installs base tools, runs "dnf update", sets SELinux to
+#                    permissive, reboots if a new kernel was installed (re-run
+#                    the script after the reboot), installs kernel-devel that
+#                    matches the running kernel
+#    3. download   - downloads the RackWare installer (or uses a local copy) and
+#                    verifies its built-in MD5 checksum
+#    4. iso        - optionally pre-stages the SystemRescue 7.01 ISO in /opt/iso
+#                    (the installer's own SourceForge download can take hours)
+#    5. install    - runs the official RackWare installer and answers every
+#                    prompt from the options below (driven by "expect")
+#    6. post       - shows service status and the license pre-install file
+#
+#  Typical use:
+#     sudo bash install-rmm77.sh --installer-url 'ftp://USER:PASS@ftp.rackwareinc.com/my_releases/rackware-v7.7.6.5-x86_64.sh' --accept-eula
+#
+#  Run "bash install-rmm77.sh --help" for every option.
+#
+#  Exit codes: 0 = installed, 1 = error, 3 = rebooting after an OS update
+#  (run the same command again after the reboot).
+# =============================================================================
+set -o pipefail
+
+SCRIPT_VERSION="1.0 (validated with RMM v7.7.6.5 on Rocky Linux 8.10, Nov 2026)"
+
+# ----------------------------- defaults --------------------------------------
+INSTALLER_URL="${RW_INSTALLER_URL:-}"
+INSTALLER_FILE=""
+WORKDIR="/root/rackware-install"
+ACCEPT_EULA="no"
+ADMIN_PW_FILE=""
+LOG_DAYS=30
+NTP_SERVER="pool.ntp.org"
+CLOUD_ISO="Y"          # ISO for Linux cloud images / OLVM / OpenShift / KVM templateless provisioning
+VCENTER_ISO="N"        # ISO for vCenter autoprovision (installer only prints a manual-download hint)
+ZFS="N"                # Y = configure ZFS storage pool (DR / store-and-forward); needs an empty raw disk
+GUI_TYPE="R"           # R = RackWare Management Module
+REBOOT_AT_END="no"
+ASSUME_YES="no"
+SKIP_UPDATE="no"
+USE_TMUX="auto"
+CHECK_ONLY="no"
+MIN_FREE_GB=40         # installer 11.3 GB + extraction 12 GB + /opt/rackware 14 GB + ISO 0.7 GB
+
+SR_ISO_NAME="systemrescue-7.01-amd64.iso"
+SR_ISO_SHA256="767c27d42e949bbb34c8a999b35e7665450be476af556e6ad6988a11b9ad4e68"
+SR_ISO_URL="https://downloads.sourceforge.net/project/systemrescuecd/sysresccd-x86/7.01/systemrescue-7.01-amd64.iso"
+
+ORIG_ARGS=("$@")
+
+# ----------------------------- helpers ---------------------------------------
+if [ -t 1 ]; then C_G=$'\e[32m'; C_Y=$'\e[33m'; C_R=$'\e[31m'; C_B=$'\e[1m'; C_0=$'\e[0m'; else C_G=; C_Y=; C_R=; C_B=; C_0=; fi
+LOG=""
+log()   { local m="[$(date '+%F %T')] $*"; echo "${C_B}${m}${C_0}"; [ -n "$LOG" ] && echo "$m" >>"$LOG"; }
+ok()    { echo "  ${C_G}[ OK ]${C_0} $*";   [ -n "$LOG" ] && echo "  [ OK ] $*" >>"$LOG"; }
+warn()  { echo "  ${C_Y}[WARN]${C_0} $*";   [ -n "$LOG" ] && echo "  [WARN] $*" >>"$LOG"; }
+fail()  { echo "  ${C_R}[FAIL]${C_0} $*";   [ -n "$LOG" ] && echo "  [FAIL] $*" >>"$LOG"; }
+die()   { echo "${C_R}ERROR:${C_0} $*" >&2; [ -n "$LOG" ] && echo "ERROR: $*" >>"$LOG"; exit 1; }
+yn()    { case "${1^^}" in Y|YES) echo Y;; N|NO) echo N;; *) die "expected Y or N, got '$1'";; esac; }
+
+usage() {
+cat <<EOF
+install-rmm77.sh ${SCRIPT_VERSION}
+
+Usage: sudo bash install-rmm77.sh [options]
+
+Installer source (one of them is required unless the installer is already in --workdir):
+  --installer-url URL     ftp/https URL of rackware-v7.7.x-x86_64.sh (from RackWare)
+                          (or set environment variable RW_INSTALLER_URL)
+  --installer FILE        path to an installer you already copied to this server
+
+Installer answers:
+  --accept-eula           accept the RackWare EULA and the Microsoft ADK license
+                          automatically. Without it the script stops at each license
+                          so you can read it and type 'yes' yourself.
+  --admin-password-file F file whose first line is the password for the RMM GUI user
+                          'admin' (or set RMM_ADMIN_PASSWORD). Otherwise you are asked.
+  --log-days N            days the RMM keeps job logs (default ${LOG_DAYS})
+  --ntp SERVER            NTP server for the RMM time sync (default ${NTP_SERVER}).
+                          A custom server is configured in chrony (the installer's own
+                          NTP check does not work on EL8). Cloud examples:
+                          GCP metadata.google.internal, OCI 169.254.169.254,
+                          AWS 169.254.169.123, Azure time.windows.com
+  --no-cloud-iso          do not install the SystemRescue ISO (only needed for Linux
+                          cloud-image, OLVM, OpenShift and KVM templateless targets)
+  --vcenter-iso           answer Y to "Download ISO for vCenter autoprovision"
+  --zfs                   configure a ZFS storage pool (DR / store-and-forward).
+                          Attach an EMPTY raw disk first; you pick the disk(s) at the prompt.
+
+Behaviour:
+  --workdir DIR           where the installer is stored (default ${WORKDIR})
+  --skip-update           do not run "dnf update"
+  --yes                   reboot automatically when the OS update needs it
+  --reboot                reboot at the end of the install (default: no)
+  --no-tmux               do not re-launch inside tmux when run over SSH
+  --check                 run the preflight checks only
+  -h, --help              this help
+EOF
+}
+
+# ----------------------------- arguments -------------------------------------
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --installer-url)       INSTALLER_URL="$2"; shift 2;;
+    --installer)           INSTALLER_FILE="$2"; shift 2;;
+    --workdir)             WORKDIR="$2"; shift 2;;
+    --accept-eula)         ACCEPT_EULA="yes"; shift;;
+    --admin-password-file) ADMIN_PW_FILE="$2"; shift 2;;
+    --log-days)            LOG_DAYS="$2"; shift 2;;
+    --ntp)                 NTP_SERVER="$2"; shift 2;;
+    --no-cloud-iso)        CLOUD_ISO="N"; shift;;
+    --cloud-iso)           CLOUD_ISO="Y"; shift;;
+    --vcenter-iso)         VCENTER_ISO="Y"; shift;;
+    --zfs)                 ZFS="Y"; shift;;
+    --skip-update)         SKIP_UPDATE="yes"; shift;;
+    --yes|-y)              ASSUME_YES="yes"; shift;;
+    --reboot)              REBOOT_AT_END="yes"; shift;;
+    --no-tmux)             USE_TMUX="no"; shift;;
+    --check)               CHECK_ONLY="yes"; shift;;
+    -h|--help)             usage; exit 0;;
+    *) usage; die "unknown option: $1";;
+  esac
+done
+
+[ "$(id -u)" -eq 0 ] || die "run as root:  sudo bash $0 ${ORIG_ARGS[*]}"
+[[ "$LOG_DAYS" =~ ^[0-9]+$ ]] || die "--log-days must be a number"
+
+# ----------------------------- tmux wrapper ----------------------------------
+# On some clouds (GCP, for example) "dnf update" restarts the guest agent and the
+# SSH session drops. Running inside tmux keeps the install alive; reconnect with
+#   sudo tmux attach -t rwinstall
+if [ "$USE_TMUX" = "auto" ] && [ "$CHECK_ONLY" = "no" ] && [ -n "${SSH_CONNECTION:-}" ] && [ -t 0 ] && [ -t 1 ] \
+   && [ -z "${TMUX:-}" ] && [ -z "${STY:-}" ] && [ -z "${RW_IN_TMUX:-}" ]; then
+  command -v tmux >/dev/null 2>&1 || dnf -y -q install tmux >/dev/null 2>&1 || true
+  if command -v tmux >/dev/null 2>&1; then
+    self="$(readlink -f "$0")"
+    echo "Re-launching inside tmux session 'rwinstall' (reconnect with: sudo tmux attach -t rwinstall)"
+    sleep 2
+    # Environment variables (RW_INSTALLER_URL, RMM_ADMIN_PASSWORD) reach the tmux
+    # session through the inherited environment, not the command line.
+    export RW_INSTALLER_URL="$INSTALLER_URL" RW_IN_TMUX=1
+    tmux kill-session -t rwinstall 2>/dev/null
+    exec tmux new-session -s rwinstall \
+         "bash '$self' $(printf '%q ' "${ORIG_ARGS[@]}"); echo; echo 'Press Enter to close this tmux window.'; read -r _"
+  fi
+fi
+
+mkdir -p "$WORKDIR" && chmod 700 "$WORKDIR"
+LOG="$WORKDIR/install-rmm77-$(date +%Y%m%d-%H%M%S).log"
+touch "$LOG"; chmod 600 "$LOG"
+log "install-rmm77.sh ${SCRIPT_VERSION}"
+log "Log file: $LOG"
+
+# ----------------------------- 1. preflight ----------------------------------
+preflight() {
+  log "STEP 1/6 - Preflight checks"
+  local errors=0
+  . /etc/os-release 2>/dev/null
+  local major="${VERSION_ID%%.*}"
+  case "$ID" in
+    rocky|ol|rhel|almalinux|centos)
+      if [ "$major" = "8" ]; then ok "OS: $PRETTY_NAME"; else fail "OS: $PRETTY_NAME - RMM 7.7 needs an EL 8.x release"; errors=$((errors+1)); fi;;
+    *) fail "OS: ${PRETTY_NAME:-unknown} - use Rocky Linux, Oracle Linux or RHEL 8.x"; errors=$((errors+1));;
+  esac
+  [ "$(uname -m)" = "x86_64" ] && ok "Architecture x86_64" || { fail "Architecture $(uname -m) - x86_64 required"; errors=$((errors+1)); }
+
+  local cpu mem_gb
+  cpu=$(nproc); mem_gb=$(awk '/MemTotal/{printf "%d", ($2/1024/1024)+0.5}' /proc/meminfo)
+  [ "$cpu" -ge 4 ] && ok "vCPU: $cpu" || warn "vCPU: $cpu (RackWare recommends 4; fine for a lab)"
+  if   [ "$mem_gb" -ge 30 ]; then ok "Memory: ${mem_gb} GB"
+  elif [ "$mem_gb" -ge 15 ]; then ok "Memory: ${mem_gb} GB (POC sizing; RackWare recommends 32 GB for production)"
+  else warn "Memory: ${mem_gb} GB (use 16 GB for a POC, 32 GB for production)"; fi
+
+  local free_gb
+  free_gb=$(df -BG --output=avail "$WORKDIR" | tail -1 | tr -dc '0-9')
+  # an installer that is already on disk does not need space again
+  if [ -n "$INSTALLER_FILE" ] || ls "$WORKDIR"/rackware-v7*.sh >/dev/null 2>&1; then MIN_FREE_GB=$((MIN_FREE_GB-12)); fi
+  if [ "$free_gb" -ge "$MIN_FREE_GB" ]; then ok "Free space for $WORKDIR: ${free_gb} GB"
+  else fail "Free space for $WORKDIR: ${free_gb} GB - need at least ${MIN_FREE_GB} GB (put all disk space in /)"; errors=$((errors+1)); fi
+  for d in /opt /tmp; do
+    local f; f=$(df -BG --output=avail "$d" | tail -1 | tr -dc '0-9')
+    [ "$f" -ge 15 ] && ok "Free space in $d: ${f} GB" || { fail "Free space in $d: ${f} GB - need 15+ GB"; errors=$((errors+1)); }
+  done
+
+  if [ -d /sys/firmware/efi ]; then
+    if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi 'enabled'; then
+      fail "Secure Boot is ENABLED - disable it in the VM/cloud settings, then re-run"; errors=$((errors+1))
+    else ok "UEFI firmware, Secure Boot disabled"; fi
+  else ok "BIOS firmware (Secure Boot not applicable)"; fi
+
+  if curl -sS -m 15 -o /dev/null https://dl.fedoraproject.org/ 2>/dev/null; then ok "Internet (HTTPS) reachable"
+  else fail "No HTTPS access to the Internet - the installer needs outbound 80/443 (dnf, EPEL)"; errors=$((errors+1)); fi
+  getent hosts "$(hostname)" >/dev/null && ok "Hostname $(hostname) resolves" || warn "Hostname $(hostname) does not resolve - add it to /etc/hosts"
+  if command -v chronyd >/dev/null 2>&1 && [ "$NTP_SERVER" != "" ]; then
+    if timeout 20 chronyd -Q -t 10 "server $NTP_SERVER iburst" >/dev/null 2>&1; then ok "NTP server $NTP_SERVER answers"
+    else warn "NTP server $NTP_SERVER did not answer (UDP 123). The RMM license needs a reachable NTP server - see --ntp"; fi
+  fi
+  if dnf -q repolist 2>/dev/null | grep -q .; then ok "dnf repositories configured"
+  else fail "No dnf repositories - RHEL must be registered (subscription-manager) or have a local repo"; errors=$((errors+1)); fi
+  local lang="${LANG:-}"; [[ "$lang" =~ ^(en_|C\.|C$|POSIX) || -z "$lang" ]] && ok "Locale: ${lang:-default}" || warn "Locale $lang - RackWare supports English locale on the RMM"
+
+  if [ -d /opt/rackware ] && [ -x /opt/rackware/bin/rwadm ]; then warn "RackWare is already installed - the installer will run as a re-install/upgrade (data is kept)"; fi
+  [ "$errors" -eq 0 ] || die "$errors preflight check(s) failed - fix them and re-run"
+}
+
+# ----------------------------- 2. prep ---------------------------------------
+# The RMM license needs working time sync. In v7.7.6.5 the installer's own NTP check
+# runs "ntpdate", which EL8 does not ship, so a custom server typed at the installer
+# prompt is rejected and it falls back to pool.ntp.org. The installer itself says an
+# NTP daemon may be configured instead - so a custom --ntp server goes into chrony.
+configure_time() {
+  systemctl enable --now chronyd >>"$LOG" 2>&1 || true
+  if [ "$NTP_SERVER" != "pool.ntp.org" ]; then
+    if ! awk -v s="$NTP_SERVER" '($1=="server"||$1=="pool") && $2==s {f=1} END{exit !f}' /etc/chrony.conf; then
+      cp -n /etc/chrony.conf /etc/chrony.conf.pre-rmm
+      echo "server $NTP_SERVER iburst" >> /etc/chrony.conf
+      systemctl restart chronyd
+      ok "Added 'server $NTP_SERVER iburst' to /etc/chrony.conf (backup: chrony.conf.pre-rmm)"
+    else
+      ok "chrony already uses $NTP_SERVER"
+    fi
+  fi
+  chronyc waitsync 6 0 0 5 >/dev/null 2>&1
+  if chronyc tracking 2>/dev/null | grep -q 'Leap status *: Normal'; then
+    ok "Time is synchronized ($(chronyc tracking | awk -F': ' '/Reference ID/{print $2}'))"
+  else
+    warn "chrony is not synchronized yet - check 'chronyc sources' before licensing the RMM"
+  fi
+}
+
+running_kernel_is_latest() {
+  local def; def=$(grubby --default-kernel 2>/dev/null | sed 's#.*/vmlinuz-##')
+  [ -z "$def" ] || [ "$def" = "$(uname -r)" ]
+}
+
+prep() {
+  log "STEP 2/6 - Prepare the operating system"
+  dnf -y -q install wget tar ftp curl tmux expect chrony >>"$LOG" 2>&1 || die "dnf install of base tools failed (see $LOG)"
+  ok "Base tools installed (wget tar ftp curl tmux expect chrony)"
+  configure_time
+
+  if [ "$SKIP_UPDATE" = "no" ]; then
+    log "Running 'dnf -y update' (can take several minutes)"
+    dnf -y update >>"$LOG" 2>&1 || die "dnf update failed (see $LOG)"
+    ok "Operating system updated"
+  else warn "Skipping dnf update (--skip-update)"; fi
+
+  # SELinux must be Disabled or Permissive for RMM 7.7 (the installer later disables it at boot).
+  if [ -f /etc/selinux/config ]; then
+    sed -i 's/^SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config
+    [ "$(getenforce 2>/dev/null)" = "Enforcing" ] && setenforce 0
+    ok "SELinux: $(getenforce 2>/dev/null) (config: $(awk -F= '/^SELINUX=/{print $2}' /etc/selinux/config))"
+  fi
+
+  if ! running_kernel_is_latest; then
+    warn "A newer kernel was installed ($(grubby --default-kernel | sed 's#.*/vmlinuz-##')); running $(uname -r)."
+    echo
+    echo "  The server must reboot so kernel-devel matches the running kernel."
+    echo "  After the reboot, run the SAME command again - finished steps are skipped."
+    echo
+    if [ "$ASSUME_YES" = "yes" ]; then log "Rebooting in 10 seconds (--yes)"; sleep 10; systemctl reboot; exit 3
+    else read -r -p "  Reboot now? [Y/n] " a; [[ "${a:-Y}" =~ ^[Yy] ]] && { systemctl reboot; exit 3; }; die "Reboot, then re-run the script"; fi
+  fi
+  ok "Running the newest kernel: $(uname -r)"
+
+  local kdev="kernel-devel-$(uname -r)"
+  [[ "$(uname -r)" == *uek* ]] && kdev="kernel-uek-devel-$(uname -r)"
+  if rpm -q "$kdev" >/dev/null 2>&1; then ok "$kdev already installed"
+  else
+    dnf makecache -q >>"$LOG" 2>&1
+    dnf -y install "$kdev" >>"$LOG" 2>&1 || die "Could not install $kdev (see $LOG)"
+    ok "$kdev installed"
+  fi
+}
+
+# ----------------------------- 3. download -----------------------------------
+INSTALLER=""
+download() {
+  log "STEP 3/6 - Get the RackWare installer"
+  if [ -n "$INSTALLER_FILE" ]; then
+    [ -f "$INSTALLER_FILE" ] || die "installer not found: $INSTALLER_FILE"
+    INSTALLER="$(readlink -f "$INSTALLER_FILE")"
+  elif [ -n "$INSTALLER_URL" ]; then
+    local name; name="$(basename "${INSTALLER_URL%%\?*}")"
+    INSTALLER="$WORKDIR/$name"
+    if [ -s "$INSTALLER" ] && bash "$INSTALLER" --check >/dev/null 2>&1; then
+      ok "Installer already downloaded and verified: $INSTALLER"; return
+    fi
+    log "Downloading $name (about 11 GB) - the URL is not written to the log"
+    local prog=(); [ -t 1 ] && prog=(--show-progress)
+    wget -q "${prog[@]}" -c -O "$INSTALLER" "$INSTALLER_URL" \
+      || die "Download failed. Check the URL/credentials RackWare gave you."
+  else
+    INSTALLER="$(ls -1t "$WORKDIR"/rackware-v7*.sh 2>/dev/null | head -1)"
+    [ -n "$INSTALLER" ] || die "no installer: use --installer-url URL or --installer FILE"
+  fi
+  chmod 755 "$INSTALLER"
+  log "Verifying installer checksum (about 1 minute)"
+  bash "$INSTALLER" --check >>"$LOG" 2>&1 || die "Installer checksum FAILED - delete $INSTALLER and download again"
+  ok "Installer verified: $INSTALLER ($(du -h "$INSTALLER" | cut -f1))"
+}
+
+# ----------------------------- 4. iso ----------------------------------------
+stage_iso() {
+  [ "$CLOUD_ISO" = "Y" ] || { log "STEP 4/6 - SystemRescue ISO not requested (--no-cloud-iso)"; return; }
+  log "STEP 4/6 - Pre-stage SystemRescue ISO in /opt/iso"
+  mkdir -p /opt/iso && chmod 700 /opt/iso
+  local iso="/opt/iso/$SR_ISO_NAME"
+  if [ -f "$iso" ] && echo "$SR_ISO_SHA256  $iso" | sha256sum -c --quiet >/dev/null 2>&1; then ok "ISO already present and verified"; return; fi
+  # SourceForge often serves this file at ~100-200 KB/s per connection; aria2 (EPEL) splits it into 16.
+  if ! command -v aria2c >/dev/null 2>&1; then
+    rpm -q epel-release >/dev/null 2>&1 || dnf -y -q install epel-release >>"$LOG" 2>&1 \
+      || dnf -y -q install "https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm" >>"$LOG" 2>&1
+    dnf -y -q install aria2 >>"$LOG" 2>&1 || true
+  fi
+  rm -f "$iso" "$iso.aria2"
+  if command -v aria2c >/dev/null 2>&1; then
+    log "Downloading $SR_ISO_NAME (700 MB) with 16 parallel connections"
+    aria2c -q -x16 -s16 -k1M --file-allocation=none --max-tries=10 --retry-wait=5 -d /opt/iso -o "$SR_ISO_NAME" "$SR_ISO_URL" >>"$LOG" 2>&1
+  else
+    log "Downloading $SR_ISO_NAME (700 MB) with curl - this can be slow"
+    curl -fL --retry 5 -o "$iso" "$SR_ISO_URL" >>"$LOG" 2>&1
+  fi
+  if echo "$SR_ISO_SHA256  $iso" | sha256sum -c --quiet >/dev/null 2>&1; then chmod 600 "$iso"; ok "ISO downloaded and SHA-256 verified"
+  else rm -f "$iso"; warn "ISO download failed - the installer will try again itself (slow). You can copy it to $iso later."; fi
+}
+
+# ----------------------------- 5. install ------------------------------------
+get_admin_password() {
+  if [ -n "${RMM_ADMIN_PASSWORD:-}" ]; then return; fi
+  if [ -n "$ADMIN_PW_FILE" ]; then
+    [ -r "$ADMIN_PW_FILE" ] || die "cannot read $ADMIN_PW_FILE"
+    RMM_ADMIN_PASSWORD="$(head -n1 "$ADMIN_PW_FILE" | tr -d '\r\n')"; export RMM_ADMIN_PASSWORD; return
+  fi
+  echo
+  echo "Choose the password for the RMM GUI user 'admin' (Linux password policy applies:"
+  echo "at least 8 characters, not based on a dictionary word)."
+  local p1 p2
+  while :; do
+    read -r -s -p "  admin password: " p1; echo
+    read -r -s -p "  repeat password: " p2; echo
+    [ -n "$p1" ] && [ "$p1" = "$p2" ] && break
+    echo "  Passwords are empty or do not match - try again."
+  done
+  RMM_ADMIN_PASSWORD="$p1"; export RMM_ADMIN_PASSWORD
+}
+
+install_rmm() {
+  log "STEP 5/6 - Run the RackWare installer (about 25-35 minutes)"
+  get_admin_password
+  local exp="$WORKDIR/.rw-answers.exp"
+  cat >"$exp" <<'EXPECT_EOF'
+# Answers the RackWare 7.7 installer prompts. Values come from environment variables.
+set timeout -1
+log_user 1
+log_file -a $env(RW_LOG)
+set ifstate 0
+proc handoff {why} {
+  send_user "\n\n>>> install-rmm77: $why\n>>> Answer this prompt yourself and press Enter - automation then continues.\n"
+  interact "\r" {send "\r"; return}
+}
+spawn -noecho bash $env(RW_INSTALLER)
+expect {
+  -re {--More--}                                            { send " "; exp_continue }
+  -re {Enter your acceptance: ?$} {
+      if {$env(RW_ACCEPT) eq "yes"} { send "yes\r" } else { handoff "read the license above; type yes to accept" }
+      exp_continue }
+  -re {Install [^\n]*\(Y/N\)[^\n]*: ?$}                     { send "Y\r"; exp_continue }
+  -re {Disable SELinux[^\n]*: ?$}                           { send "Y\r"; exp_continue }
+  -re {Modify iptables[^\n]*: ?$}                           { send "Y\r"; exp_continue }
+  -re {ISO for vCenter[^\n]*: ?$}                           { send "$env(RW_VCENTER_ISO)\r"; exp_continue }
+  -re {ISO for (linux|Linux) [Cc]loud[^\n]*: ?$}            { send "$env(RW_CLOUD_ISO)\r"; exp_continue }
+  -re {ISO for linux vcenter[^\n]*: ?$}                     { send "$env(RW_VCENTER_ISO)\r"; exp_continue }
+  -re {log files are retained[^\n]*: ?$}                    { send "$env(RW_LOG_DAYS)\r"; exp_continue }
+  -re {Self Service Portal \(Azure\)[^\n]*\]: ?$}           { send "$env(RW_GUI)\r"; exp_continue }
+  -re {(New|Retype new) password: ?$} {
+      if {$env(RMM_ADMIN_PASSWORD) eq ""} { handoff "type the admin password" } else { send -- "$env(RMM_ADMIN_PASSWORD)\r" }
+      exp_continue }
+  -re {BAD PASSWORD[^\n]*\n}                                { send_user "\n>>> The admin password was rejected by the password policy.\n"; exp_continue }
+  -re {secret passphrase[^\n]*}                             { handoff "enter the CMDB secret passphrase (keep it safe - it encrypts the RMM database)"; exp_continue }
+  -re {install and configure ZFS[^\n]*: ?$}                 { send "$env(RW_ZFS)\r"; exp_continue }
+  -re {\[A\]dd disks[^\n]*: ?$} {
+      if {$env(RW_ZFS) eq "Y"} { handoff "add the empty disk(s) for the ZFS pool (A), then F" } else { send "F\r" }
+      exp_continue }
+  -re {\[R\]esume RMM installation[^\n]*: ?$}               { send "R\r"; exp_continue }
+  -re {Do you want to continue \(Y/N\)[^\n]*: ?$}           { send "Y\r"; exp_continue }
+  -re {interfaces for rmm to listen on[^\n]*: ?$} {
+      if {$ifstate == 0} { send "A\r"; set ifstate 1 } else { send "F\r" }
+      exp_continue }
+  -re {Enter interface name[^\n]*: ?$}                      { send "all\r"; exp_continue }
+  -re {configure NTP SERVER[^\n]*: ?$}                      { send "Y\r"; exp_continue }
+  -re {setup custom NTP Server[^\n]*: ?$}                   { send "N\r"; exp_continue }
+  -re {Enter NTP Server[^\n]*: ?$}                          { send "$env(RW_NTP)\r"; exp_continue }
+  -re {Would you like to try again\?[^\n]*: ?$} {
+      # Known v7.7.6.5 issue on EL8: the check runs "ntpdate", which EL8 does not have,
+      # so it fails for every server. Reachability was already tested in preflight.
+      send_user "\n>>> install-rmm77: ignoring the installer NTP check (it needs ntpdate, absent on EL8)\n"
+      send "N\r"; exp_continue }
+  -re {NAT IP[^\n]*: ?$}                                    { send "F\r"; exp_continue }
+  -re {reboot now[^\n]*: ?$}                                { send "N\r"; exp_continue }
+  -re {(\(Y/N\)|\(y/n\)|\[[A-Za-z0-9]+\])[^\n]*: ?$}         { handoff "prompt not known to this script"; exp_continue }
+  eof
+}
+catch wait result
+exit [lindex $result 3]
+EXPECT_EOF
+  chmod 600 "$exp"
+  local inst_dir; inst_dir="$(dirname "$INSTALLER")"
+  ( cd "$inst_dir" && \
+    RW_LOG="$LOG" RW_INSTALLER="$INSTALLER" RW_ACCEPT="$ACCEPT_EULA" RW_VCENTER_ISO="$VCENTER_ISO" \
+    RW_CLOUD_ISO="$CLOUD_ISO" RW_LOG_DAYS="$LOG_DAYS" RW_GUI="$GUI_TYPE" RW_ZFS="$ZFS" RW_NTP="$NTP_SERVER" \
+    RMM_ADMIN_PASSWORD="$RMM_ADMIN_PASSWORD" expect -f "$exp" )
+  local rc=$?
+  rm -f "$exp"
+  [ $rc -eq 0 ] || die "The RackWare installer exited with code $rc - see $LOG and /var/log/rackware/rwadm.log"
+  ok "RackWare installer finished"
+}
+
+# ----------------------------- 6. post ---------------------------------------
+post() {
+  log "STEP 6/6 - Result"
+  local pre; pre="$(ls -1t /etc/rackware/rwlicense_preinstall* 2>/dev/null | head -1)"
+  bash -lc 'rwadm status all' 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'running|stopped' | sed 's/^/    /'
+  local ip; ip="$(curl -s -m 3 -H 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip 2>/dev/null)"
+  [[ "$ip" =~ ^[0-9.]+$ ]] || ip="$(hostname -I | awk '{print $1}')"
+  echo
+  echo "${C_G}${C_B}RackWare RMM is installed.${C_0}  (\"rmm: stopped\" is normal until the license is applied)"
+  echo
+  echo "  NEXT STEPS"
+  if [ -n "$pre" ]; then
+    # Every installer run writes a NEW request file; always send the newest one.
+    local u="${SUDO_USER:-}" h=""
+    [ -n "$u" ] && [ "$u" != "root" ] && h="$(getent passwd "$u" | cut -d: -f6)"
+    echo "  1. Send the license request file to licensing@rackwareinc.com"
+    echo "       $pre"
+    if [ -n "$h" ] && [ -d "$h" ]; then
+      cp -f "$pre" "$h/" && chown "$u": "$h/$(basename "$pre")" && chmod 600 "$h/$(basename "$pre")"
+      echo "     A copy is in $h - from your PC:  scp $u@$ip:$(basename "$pre") ."
+    else
+      cp -f "$pre" "$WORKDIR/" && chmod 600 "$WORKDIR/$(basename "$pre")"
+      echo "     A copy is in $WORKDIR (root only)."
+    fi
+    echo "     Say which license you need (Assessment, Migration or DR) and how many servers."
+    echo "     If you run the installer again, a new request file is created - send the newest one."
+  fi
+  echo "  2. When the license file arrives, copy it into /etc/rackware/ and run:"
+  echo "       sudo -i rwadm restart all ; sudo -i rwadm status all ; sudo -i rw rmm show"
+  echo "  3. Open https://$ip/  and log in as 'admin' (allow TCP 443 in the cloud firewall)."
+  echo
+  echo "  Full log: $LOG"
+  if [ "$REBOOT_AT_END" = "yes" ]; then log "Rebooting in 10 seconds (--reboot)"; sleep 10; systemctl reboot
+  else echo "  A reboot is required to finish (SELinux is disabled at boot): sudo systemctl reboot"; fi
+}
+
+# ----------------------------- main ------------------------------------------
+preflight
+[ "$CHECK_ONLY" = "yes" ] && { log "Preflight only (--check) - done."; exit 0; }
+prep
+download
+stage_iso
+install_rmm
+post

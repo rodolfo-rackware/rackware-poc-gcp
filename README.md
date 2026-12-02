@@ -1,0 +1,77 @@
+# RackWare RMM 7.7 – POC deployment on Google Cloud
+
+This package creates a RackWare Management Module (RMM) in your Google Cloud organization and installs the RackWare software on it automatically. A setup wizard shows your real projects, networks and zones, and you pick from the lists.
+
+## What you need
+- The **RackWare download link** (`ftp://...rackware-v7.7.x-x86_64.sh`) from your RackWare contact. It is not part of this package; the wizard asks for it.
+- **Owner** on the project where the RMM will run. The wizard checks this.
+- For a Shared VPC: permission to use the subnet (Compute Network User). If you can't create firewall rules or Cloud NAT in the host project, the wizard writes the request for your network team.
+- About **25 minutes**. Most of it is the automatic install, and you can close the browser meanwhile.
+
+## Deploy
+1. Open **Google Cloud Shell** (the `>_` icon at the top of the Google Cloud console).
+2. Run:
+   ```bash
+   curl -fLO https://github.com/rodolfo-rackware/rackware-poc-gcp/releases/latest/download/rackware-rmm-gcp-poc.zip && unzip -o rackware-rmm-gcp-poc.zip -d rackware-rmm && cd rackware-rmm && bash deploy.sh
+   ```
+   (Or download the zip from the [latest release](https://github.com/rodolfo-rackware/rackware-poc-gcp/releases/latest) and upload it with the Cloud Shell menu ⋮ → **Upload**.)
+   On the first run the script installs Terraform into `.tools/` in this folder (Cloud Shell no longer includes it; downloaded from releases.hashicorp.com and checksum-verified) and the wizard's dialog boxes (whiptail).
+3. Follow the wizard. Use the arrows to move and Enter to choose; Esc or **Back** returns to the previous step. In the text boxes (licenses, summary), press Tab and then Enter to continue.
+
+| Step | You choose | The wizard checks |
+|---|---|---|
+| Licenses | Accept the RackWare EULA and the Microsoft ADK license | – |
+| RackWare software | Paste the download link from RackWare | That the link and its password work |
+| 1. Project | Any project you can see, with its folder. A search box appears when you have many projects. | Billing, your permissions, and the org policies that would block the RMM (Shielded VM, trusted images, external IPs, service-account keys, locations) |
+| 2. Network | Your project's own subnets **and** the Shared VPC subnets shared with you | Subnets restricted by policy are hidden |
+| 3. VM | Name, size (4 vCPU/16 GB by default), disk, and zone | Zones that offer that size; name not already used |
+| 4. Access | **Public IP** (web console open only to your IP addresses) or **no public IP** (IAP tunnel, VPN, Interconnect) | Without a public IP: whether a Cloud NAT exists; it offers to create one |
+| 5. Firewall | Create the 22/443 rules, or leave them to your network team | Whether you can create rules in the network's project (the host project for a Shared VPC) |
+| 6. Auto-provisioning | Projects where RackWare may create target VMs | Your rights to grant roles in them; Compute Network User on the Shared VPC host |
+| Summary | **Deploy** or go Back | – |
+
+Then wait for `ready`. The script shows the web console address, the `admin` password and the **license request file**.
+
+`bash deploy.sh plan` runs the same wizard and only shows what would be created.
+
+## After the install
+| Task | How |
+|---|---|
+| Show address, password, license file again | `bash deploy.sh info` |
+| Follow the install | `bash deploy.sh status` |
+| SSH to the RMM | `bash deploy.sh ssh` |
+| Get a license | Email the `rwlicense_preinstall_*` file to licensing@rackwareinc.com |
+| Apply the license | `bash deploy.sh ssh`, copy the license file to `/etc/rackware/`, then `sudo -i rwadm restart all` |
+| Let RMM create target VMs (auto-provisioning) | After licensing, RMM web console → **Configuration → Clouduser → Add** (one per target project): Provider **Google**, GCP Service File **File path on RMM** = `/root/rackware-gcp-autoprovision.json`, Project ID = the target project |
+| Web console without public IP | `gcloud compute start-iap-tunnel <vm> 443 --local-host-port=localhost:8443 --zone=<zone> --project=<project>`, then open https://localhost:8443 (`bash deploy.sh info` prints the exact command) |
+| Delete everything | `bash deploy.sh destroy` |
+
+## What gets created
+| Resource | Where | Details |
+|---|---|---|
+| VM `<name>` | RMM project | Rocky Linux 8, Secure Boot off, on the subnet you chose |
+| Static public IP `<name>-ip` | RMM project | Only with "Public IP" |
+| Firewall rules `<name>-<id>-iap` / `-admin` | Network's project (host for a Shared VPC) | tcp 22/443 from Google IAP (`35.235.240.0/20`) and from your IPs |
+| Cloud NAT `<name>-<id>-nat` + router | Network's project | Only if you asked for it (no public IP, no existing NAT) |
+| Service account `<name>-vm` | RMM project | Identity of the VM; can only read its two secrets and write logs |
+| Secrets | RMM project | `<name>-admin-password`, `<name>-autoprovision-key` |
+| Service account `<name>-ap` | RMM project | Auto-provisioning: custom role *RackWare Autoprovision* (the permissions from RackWare's GCP guide) and *Service Account User* in each target project, plus *Compute Network User* on the Shared VPC host. Its key is copied to the RMM. |
+| APIs enabled (never disabled) | RMM project; target projects | RMM project: Service Usage, Cloud Resource Manager, Compute Engine, IAM, Secret Manager, IAP. Target projects: Compute Engine, IAM, Cloud Resource Manager. The wizard and `deploy.sh` enable the missing ones when you are allowed to (Owner, Editor or Service Usage Admin); otherwise they print the `gcloud services enable` command and save it in `enable-apis.txt`. |
+
+If something had to be left to your network team, it is listed in `network-team-requests.txt`.
+
+## Without the wizard (automation)
+Copy `terraform.tfvars.example` to `terraform.tfvars`, edit it, and run `bash deploy.sh apply`.
+
+## Troubleshooting
+- **"Your Google Cloud sign-in has expired".** Your organization limits how long a sign-in lasts. Run `gcloud auth login --update-adc` (or close and reopen Cloud Shell), then run the script again.
+- **The wizard says you are missing permissions.** Ask for the Owner role on the project. You can also continue anyway, but Terraform will fail on those steps.
+- **"The download link could not be checked".** Copy the whole link again from RackWare's email; if the password was refused or the file is not found, ask your RackWare contact for a current link. A timeout can also mean Cloud Shell blocks FTP: choose *Use it* — the RMM VM downloads the file itself.
+- **"... API has not been used in project ... or it is disabled" / "Required APIs are not enabled".** An API is switched off and your account cannot enable it. Someone with Owner, Editor or Service Usage Admin on that project runs the `gcloud services enable ...` command shown (also in `enable-apis.txt`); wait 2 minutes, then run `bash deploy.sh` again.
+- **"Could not create a key".** Your organization blocks service-account keys (`iam.disableServiceAccountKeyCreation`). Ask your admin for an exception on this project and run `bash deploy.sh` again; nothing else is affected.
+- **No progress for 15 minutes with no public IP.** The VM can't reach the Internet. Check the Cloud NAT, proxy or firewall appliance.
+- **Install error.** Run `bash deploy.sh ssh`, then `sudo tail -50 /var/log/rackware-gcp-bootstrap.log` and look in `/root/rackware-install/install-rmm77-*.log`.
+- **The web console does not open.** Check that the IP you entered is the one https://ifconfig.me shows, and that the firewall rules exist (see `network-team-requests.txt`).
+- **No dialog boxes, or the screen looks broken.** whiptail could not be installed or the window is too small; the numbered text menus work the same way. Force them with `RW_PLAIN=1 bash deploy.sh`.
+- **"Could not download Terraform".** The shell cannot reach releases.hashicorp.com. Use Cloud Shell, or install Terraform yourself.
+- **Keep this folder.** It holds the Terraform state used by `info` and `destroy`. Re-running `bash deploy.sh` here re-applies the same settings; to start over, run `destroy` first.

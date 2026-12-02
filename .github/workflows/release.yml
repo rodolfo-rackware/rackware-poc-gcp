@@ -1,0 +1,34 @@
+# Push a tag vX.Y.Z -> builds rackware-rmm-gcp-poc.zip from the tagged files and publishes it as a Release.
+# Customers download https://github.com/<owner>/<repo>/releases/latest/download/rackware-rmm-gcp-poc.zip
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the package
+        run: git archive --format=zip -o rackware-rmm-gcp-poc.zip HEAD
+      - name: Make sure no download password is inside
+        run: |
+          if unzip -p rackware-rmm-gcp-poc.zip | grep -E 'ftp://[^:/@ ]+:[^@ ]+@' | grep -vE 'USER:PASS|<user>:<password>'; then
+            echo "::error::The package contains a download link with a password"; exit 1
+          fi
+          unzip -l rackware-rmm-gcp-poc.zip
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" rackware-rmm-gcp-poc.zip \
+            --title "RackWare RMM GCP POC $GITHUB_REF_NAME" \
+            --notes "In Google Cloud Shell, run:
+
+          \`\`\`bash
+          curl -fLO https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/rackware-rmm-gcp-poc.zip && unzip -o rackware-rmm-gcp-poc.zip -d rackware-rmm && cd rackware-rmm && bash deploy.sh
+          \`\`\`
+
+          Have the RackWare download link from your RackWare contact ready: the wizard asks for it. See README.md for details."
