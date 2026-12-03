@@ -463,8 +463,16 @@ expect {
   -re {BAD PASSWORD[^\n]*\n}                                { send_user "\n>>> The admin password was rejected by the password policy.\n"; exp_continue }
   -re {secret passphrase[^\n]*}                             { handoff "enter the CMDB secret passphrase (keep it safe - it encrypts the RMM database)"; exp_continue }
   -re {install and configure ZFS[^\n]*: ?$}                 { send "$env(RW_ZFS)\r"; exp_continue }
+  -re {[Cc]onfirm adding[^\n]*\([YyNn]/[YyNn]\)[^\n]*: ?$} {
+      # v7.7.6.5 after F: "Do you confirm adding these devices to RMM Storage Pool, the data in the
+      # selected devices will be deleted now? (Y/N) [Y]:" - must come before the "add" rule below
+      if {$zdisk ne ""} { send "Y\r"
+      } elseif {$env(RW_ZFS) eq "Y"} { handoff "confirm the disk(s) for the ZFS pool (their data is deleted)"
+      } else { send "N\r" }
+      exp_continue }
   -re {[Aa]dd[^\n]*([Dd]isk|[Dd]evice)[^\n]*\([YyNn]/[YyNn]\)[^\n]*: ?$} {
-      # "add a disk to the RMM storage pool? (Y/N)" - and "add another?" once ours is in
+      # v7.7.6.5: "Add disk to RMM Storage Pool ? ( Note:Selecting 'No' will not lose your existing
+      # RMM data ) (Y/N) [Y]:" - and an "add another?" once ours is in
       if {$zdisk ne ""} { if {$disk_sent == 0} { send "Y\r" } else { send "N\r" }
       } elseif {$env(RW_ZFS) eq "Y"} { handoff "add the empty disk for the ZFS pool"
       } else { send "N\r" }
