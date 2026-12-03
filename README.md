@@ -41,7 +41,7 @@ Then wait for `ready`. Each install step shows an estimated percentage and what 
 | SSH to the RMM | `bash deploy.sh ssh` |
 | Get a license | Email the `rwlicense_preinstall_*` file to licensing@rackwareinc.com |
 | Apply the license | `bash deploy.sh ssh`, copy the license file to `/etc/rackware/`, then `sudo -i rwadm restart all` |
-| Let RMM create target VMs (auto-provisioning) | After licensing, RMM web console → **Configuration → Clouduser → Add** (one per target project): Provider **Google**, GCP Service File **File path on RMM** = `/root/rackware-gcp-autoprovision.json`, Project ID = the target project |
+| Let RMM create target VMs (auto-provisioning) | Nothing to do: within 2 minutes after the license is applied, the RMM adds the RackWare cloud user by itself (`rw clouduser add ... -p gcp`), named **GCP**, or **GCP-&lt;project&gt;** with several target projects. `bash deploy.sh info` shows it. |
 | Web console without public IP | `gcloud compute start-iap-tunnel <vm> 443 --local-host-port=localhost:8443 --zone=<zone> --project=<project>`, then open https://localhost:8443 (`bash deploy.sh info` prints the exact command) |
 | Delete everything | `bash deploy.sh destroy` |
 
@@ -54,7 +54,7 @@ Then wait for `ready`. Each install step shows an estimated percentage and what 
 | Cloud NAT `<name>-<id>-nat` + router | Network's project | Only if you asked for it (no public IP, no existing NAT) |
 | Service account `<name>-vm` | RMM project | Identity of the VM; can only read its two secrets and write logs |
 | Secrets | RMM project | `<name>-admin-password`, `<name>-autoprovision-key` |
-| Service account `<name>-ap` | RMM project | Auto-provisioning: custom role *RackWare Autoprovision* (the permissions from RackWare's GCP guide) and *Service Account User* in each target project, plus *Compute Network User* on the Shared VPC host. Its key is copied to the RMM. |
+| Service account `<name>-ap` | RMM project | Auto-provisioning: custom role *RackWare Autoprovision* (the permissions from RackWare's GCP guide) and *Service Account User* in each target project, plus *Compute Network User* on the Shared VPC host. Its key is copied to the RMM, which adds it as a RackWare cloud user after licensing. |
 | APIs enabled (never disabled) | RMM project; target projects | RMM project: Service Usage, Cloud Resource Manager, Compute Engine, IAM, Secret Manager, IAP. Target projects: Compute Engine, IAM, Cloud Resource Manager. The wizard and `deploy.sh` enable the missing ones when you are allowed to (Owner, Editor or Service Usage Admin); otherwise they print the `gcloud services enable` command and save it in `enable-apis.txt`. |
 
 If something had to be left to your network team, it is listed in `network-team-requests.txt`.
@@ -69,6 +69,7 @@ Copy `terraform.tfvars.example` to `terraform.tfvars`, edit it, and run `bash de
 - **"... API has not been used in project ... or it is disabled" / "Required APIs are not enabled".** An API is switched off and your account cannot enable it. Someone with Owner, Editor or Service Usage Admin on that project runs the `gcloud services enable ...` command shown (also in `enable-apis.txt`); wait 2 minutes, then run `bash deploy.sh` again.
 - **"Could not create a key".** Your organization blocks service-account keys (`iam.disableServiceAccountKeyCreation`). Ask your admin for an exception on this project and run `bash deploy.sh` again; nothing else is affected.
 - **No progress for 15 minutes with no public IP.** The VM can't reach the Internet. Check the Cloud NAT, proxy or firewall appliance.
+- **No cloud user 5 minutes after licensing.** Run `bash deploy.sh ssh`, then `sudo grep clouduser /var/log/rackware-gcp-bootstrap.log` for the reason. Add it yourself in the web console: **Configuration → Clouduser → Add**, Provider **Google**, GCP Service File **File path on RMM** = `/root/rackware-gcp-autoprovision.json`, Project ID = the target project.
 - **Install error.** Run `bash deploy.sh ssh`, then `sudo tail -50 /var/log/rackware-gcp-bootstrap.log` and look in `/root/rackware-install/install-rmm77-*.log`.
 - **The web console does not open.** Check that the IP you entered is the one https://ifconfig.me shows, and that the firewall rules exist (see `network-team-requests.txt`).
 - **No dialog boxes, or the screen looks broken.** whiptail could not be installed or the window is too small; the numbered text menus work the same way. Force them with `RW_PLAIN=1 bash deploy.sh`.

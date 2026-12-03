@@ -7,7 +7,8 @@
 #      when the OS update needs a reboot, the VM reboots and this continues
 #    - reports progress as guest attributes rackware/status (read by deploy.sh)
 #    - when done: publishes the license request file, reboots once, then places
-#      the auto-provisioning service-account key on the RMM
+#      the auto-provisioning service-account key on the RMM and adds the RackWare
+#      cloud user(s) for it as soon as the RMM runs (after the license)
 #  The work runs in its own systemd unit because "dnf update" upgrades the
 #  Google guest agent, which would otherwise kill a long-running startup script.
 #
@@ -25,6 +26,78 @@ md()  { curl -sf -H 'Metadata-Flavor: Google' "$MD/instance/attributes/$1"; }
 ga()  { curl -sf -X PUT -H 'Metadata-Flavor: Google' --data "$2" "$MD/instance/guest-attributes/rackware/$1" >/dev/null 2>&1; }
 say() { echo "[$(date '+%F %T')] $*"; }
 status() { ga status "$1"; say "STATUS: $1"; }
+
+# ---- RackWare cloud users for auto-provisioning (one per target project), added with
+#   rw clouduser add <name> -p gcp --gcp-service-file <key.json> --projectid <project>
+# (RMM Product Operations (CLI) Guide, 8.1.1.6). The rmm service only runs once the
+# license is applied, so a systemd timer retries every 2 minutes and switches itself off
+# when every cloud user exists. Result: guest attribute rackware/clouduser.
+CU_UNIT=rackware-clouduser
+CU_DONE=$DIR/.cloudusers-added
+rwcmd() { timeout 120 bash -lc "$1" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }   # rw needs root's login env
+clouduser_name() { if [ "$2" -eq 1 ]; then echo GCP; else echo "GCP-$1"; fi; }   # $1 project, $2 how many
+add_cloudusers() {
+  local projects p name n added=() missing=() msgs=""
+  projects="$(md rw-clouduser-projects | tr ',' ' ')"
+  if [ -z "$projects" ] || [ ! -s "$KEYFILE" ]; then
+    say "clouduser: nothing to do (no target projects or no key)"; systemctl disable --now "$CU_UNIT.timer" >/dev/null 2>&1; return 0
+  fi
+  n=$(echo $projects | wc -w)
+  for p in $projects; do
+    name="$(clouduser_name "$p" "$n")"
+    if ! rwcmd "rw clouduser show" | grep -qw -- "$name"; then
+      rwcmd "rw clouduser add '$name' -p gcp --gcp-service-file '$KEYFILE' --projectid '$p'" > "$DIR/.clouduser-$name.out"
+    fi
+    # success = the RMM lists it (rw exit codes are not documented)
+    if rwcmd "rw clouduser show" | grep -qw -- "$name"; then added+=("$name ($p)")
+    else missing+=("$name"); msgs+="clouduser $name for $p not added yet: $(tail -2 "$DIR/.clouduser-$name.out" 2>/dev/null | tr '\n' ' ' | cut -c1-200)"$'\n'; fi
+  done
+  # the timer runs every 2 minutes: log a reason only when it changes
+  if [ -n "$msgs" ] && [ "$msgs" != "$(cat "$DIR/.clouduser-last" 2>/dev/null)"$'\n' ]; then
+    printf '%s' "$msgs" | while IFS= read -r m; do say "$m"; done
+    printf '%s' "$msgs" > "$DIR/.clouduser-last"
+  fi
+  if [ ${#missing[@]} -eq 0 ]; then
+    ga clouduser "added: ${added[*]}"; say "clouduser: added ${added[*]}"
+    touch "$CU_DONE"; rm -f "$DIR"/.clouduser-*.out "$DIR/.clouduser-last"
+    systemctl disable --now "$CU_UNIT.timer" >/dev/null 2>&1
+  else
+    ga clouduser "pending: ${missing[*]} - added automatically within 2 minutes after the license is applied"
+  fi
+}
+setup_clouduser_timer() {
+  [ -f "$CU_DONE" ] && return 0
+  [ -n "$(md rw-clouduser-projects)" ] && [ -s "$KEYFILE" ] || return 0
+  cat > "/etc/systemd/system/$CU_UNIT.service" <<EOF
+[Unit]
+Description=Add the RackWare GCP cloud user(s) once the RMM runs
+[Service]
+Type=oneshot
+ExecStart=$SELF clouduser
+EOF
+  cat > "/etc/systemd/system/$CU_UNIT.timer" <<EOF
+[Unit]
+Description=Retry adding the RackWare GCP cloud user(s) every 2 minutes until done
+[Timer]
+OnActiveSec=30s
+OnBootSec=2min
+OnUnitActiveSec=2min
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now "$CU_UNIT.timer" >/dev/null 2>&1
+  ga clouduser "pending: added automatically within 2 minutes after the license is applied"
+  say "clouduser timer started"
+}
+
+# ------------------------------------------------------------- clouduser mode
+if [ "${1:-}" = "clouduser" ]; then
+  exec >>/var/log/rackware-gcp-bootstrap.log 2>&1
+  umask 077
+  add_cloudusers
+  exit 0
+fi
 
 # ------------------------------------------------------------------ boot mode
 if [ "${1:-boot}" = "boot" ]; then
@@ -129,6 +202,7 @@ if [ -f "$DONE" ]; then
   publish_progress 100 ""
   status "ready"
   fetch_autoprovision_key
+  setup_clouduser_timer
   exit 0
 fi
 
