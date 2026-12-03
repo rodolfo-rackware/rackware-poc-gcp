@@ -52,6 +52,27 @@ variable "disk_type" {
   default = "pd-balanced"
 }
 
+# ----------------------------------------------------------------- use case
+variable "use_case" {
+  description = "\"migration\" (no extra disk) or \"dr\" (Disaster Recovery: an extra disk holds the source images in the RMM's ZFS pool)."
+  type        = string
+  default     = "migration"
+  validation {
+    condition     = contains(["migration", "dr"], var.use_case)
+    error_message = "use_case must be \"migration\" or \"dr\"."
+  }
+}
+
+variable "dr_disk_gb" {
+  description = "DR only: size in GB of the extra disk for the ZFS image pool = total used space of the POC source servers (RackWare sizing rule)."
+  type        = number
+  default     = 0
+  validation {
+    condition     = var.dr_disk_gb == 0 || (var.dr_disk_gb >= 10 && var.dr_disk_gb <= 65536 && floor(var.dr_disk_gb) == var.dr_disk_gb)
+    error_message = "dr_disk_gb must be a whole number of GB between 10 and 65536."
+  }
+}
+
 # ----------------------------------------------------------------- network
 variable "network" {
   description = "VPC network: a name in project_id, or a full path (projects/HOST/global/networks/NAME) for a Shared VPC."

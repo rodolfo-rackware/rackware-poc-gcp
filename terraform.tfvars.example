@@ -11,6 +11,12 @@ name         = "rackware-rmm"
 machine_type = "e2-standard-4"
 disk_size_gb = 200
 
+# "migration" (no extra disk) or "dr" (Disaster Recovery). For DR, dr_disk_gb is the total used
+# space of the POC source servers: an empty disk of that size is attached to the RMM and added
+# to its ZFS pool during the install, to store the source images.
+use_case   = "migration"
+dr_disk_gb = 0   # e.g. 500 with use_case = "dr"
+
 # Own network: name of the network (and subnet path for a custom-mode network).
 network    = "default"
 subnetwork = ""

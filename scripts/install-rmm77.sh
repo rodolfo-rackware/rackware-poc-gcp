@@ -43,6 +43,7 @@ NTP_SERVER="pool.ntp.org"
 CLOUD_ISO="Y"          # ISO for Linux cloud images / OLVM / OpenShift / KVM templateless provisioning
 VCENTER_ISO="N"        # ISO for vCenter autoprovision (installer only prints a manual-download hint)
 ZFS="N"                # Y = configure ZFS storage pool (DR / store-and-forward); needs an empty raw disk
+ZFS_DISK=""            # with --zfs-disk: the empty disk the script adds to the pool at the installer prompt
 GUI_TYPE="R"           # R = RackWare Management Module
 REBOOT_AT_END="no"
 ASSUME_YES="no"
@@ -96,6 +97,9 @@ Installer answers:
   --vcenter-iso           answer Y to "Download ISO for vCenter autoprovision"
   --zfs                   configure a ZFS storage pool (DR / store-and-forward).
                           Attach an EMPTY raw disk first; you pick the disk(s) at the prompt.
+  --zfs-disk DEVICE       same as --zfs, and the script adds DEVICE (an EMPTY raw disk, e.g.
+                          /dev/sdb or /dev/disk/by-id/...) to the ZFS pool by itself.
+                          Size it at the total used space of the source servers (DR).
 
 Behaviour:
   --workdir DIR           where the installer is stored (default ${WORKDIR})
@@ -122,6 +126,7 @@ while [ $# -gt 0 ]; do
     --cloud-iso)           CLOUD_ISO="Y"; shift;;
     --vcenter-iso)         VCENTER_ISO="Y"; shift;;
     --zfs)                 ZFS="Y"; shift;;
+    --zfs-disk)            ZFS="Y"; ZFS_DISK="$2"; shift 2;;
     --skip-update)         SKIP_UPDATE="yes"; shift;;
     --yes|-y)              ASSUME_YES="yes"; shift;;
     --reboot)              REBOOT_AT_END="yes"; shift;;
@@ -162,6 +167,29 @@ log "install-rmm77.sh ${SCRIPT_VERSION}"
 log "Log file: $LOG"
 
 # ----------------------------- 1. preflight ----------------------------------
+# --zfs-disk: the disk must be an empty whole disk (no partitions, no file system, not
+# mounted). A cloud by-id link can appear a few seconds after boot, so wait up to a minute.
+ZFS_DEV=""; ZFS_IN_POOL="no"
+check_zfs_disk() {
+  local dev type gb
+  for _ in $(seq 1 12); do [ -b "$ZFS_DISK" ] && break; sleep 5; done
+  [ -b "$ZFS_DISK" ] || { fail "ZFS disk $ZFS_DISK not found - attach the empty DR disk to this VM"; return 1; }
+  dev="$(readlink -f "$ZFS_DISK")"
+  gb=$(( $(blockdev --getsize64 "$dev") / 1024 / 1024 / 1024 ))
+  type="$(blkid -p -o value -s TYPE "$dev" 2>/dev/null)"
+  if [ "$type" = "zfs_member" ]; then
+    ok "ZFS disk $dev (${gb} GB) is already in a ZFS pool - kept as it is"
+    ZFS_DEV="$dev"; ZFS_IN_POOL="yes"; return 0
+  fi
+  if [ "$(lsblk -no NAME "$dev" | wc -l)" -gt 1 ] || [ -n "$type" ] \
+     || [ -n "$(lsblk -no MOUNTPOINT "$dev" | tr -d '[:space:]')" ]; then
+    fail "ZFS disk $dev is not empty (partitions, a file system or mounted) - the installer needs an empty raw disk"
+    return 1
+  fi
+  ok "ZFS disk for the DR images: $dev (${gb} GB, empty)"
+  ZFS_DEV="$dev"
+}
+
 preflight() {
   log "STEP 1/6 - Preflight checks"
   local errors=0
@@ -209,6 +237,7 @@ preflight() {
   else fail "No dnf repositories - RHEL must be registered (subscription-manager) or have a local repo"; errors=$((errors+1)); fi
   local lang="${LANG:-}"; [[ "$lang" =~ ^(en_|C\.|C$|POSIX) || -z "$lang" ]] && ok "Locale: ${lang:-default}" || warn "Locale $lang - RackWare supports English locale on the RMM"
 
+  if [ -n "$ZFS_DISK" ]; then check_zfs_disk || errors=$((errors+1)); fi
   if [ -d /opt/rackware ] && [ -x /opt/rackware/bin/rwadm ]; then warn "RackWare is already installed - the installer will run as a re-install/upgrade (data is kept)"; fi
   [ "$errors" -eq 0 ] || die "$errors preflight check(s) failed - fix them and re-run"
 }
@@ -393,16 +422,29 @@ install_rmm() {
   local exp="$WORKDIR/.rw-answers.exp"
   cat >"$exp" <<'EXPECT_EOF'
 # Answers the RackWare 7.7 installer prompts. Values come from environment variables.
-set timeout -1
 log_user 1
 log_file -a $env(RW_LOG)
 set ifstate 0
+# ZFS disk (--zfs-disk): disk_sent = device typed in this round; disk_form 0 = /dev/sdX, 1 = sdX
+set zdisk $env(RW_ZFS_DISK)
+set disk_sent 0
+set disk_form 0
+set zfs_fail 0
 proc handoff {why} {
+  if {$::env(RW_UNATTENDED) eq "1"} {
+    # Nobody can type an answer (startup script, no terminal): stop instead of waiting forever.
+    send_user "\n\n>>> install-rmm77: $why - unattended run, nobody can answer; stopping the installer\n"
+    exit 4
+  }
   send_user "\n\n>>> install-rmm77: $why\n>>> Answer this prompt yourself and press Enter - automation then continues.\n"
   interact "\r" {send "\r"; return}
 }
+# Unattended: no installer phase runs 30 minutes without a prompt, so a longer silence means an
+# unknown question is waiting. With a person at the terminal, wait as long as needed.
+if {$env(RW_UNATTENDED) eq "1"} { set timeout 1800 } else { set timeout -1 }
 spawn -noecho bash $env(RW_INSTALLER)
 expect {
+  timeout                                                   { handoff "no known prompt for 30 minutes (last output above)" }
   -re {--More--}                                            { send " "; exp_continue }
   -re {Enter your acceptance: ?$} {
       if {$env(RW_ACCEPT) eq "yes"} { send "yes\r" } else { handoff "read the license above; type yes to accept" }
@@ -421,8 +463,35 @@ expect {
   -re {BAD PASSWORD[^\n]*\n}                                { send_user "\n>>> The admin password was rejected by the password policy.\n"; exp_continue }
   -re {secret passphrase[^\n]*}                             { handoff "enter the CMDB secret passphrase (keep it safe - it encrypts the RMM database)"; exp_continue }
   -re {install and configure ZFS[^\n]*: ?$}                 { send "$env(RW_ZFS)\r"; exp_continue }
+  -re {[Aa]dd[^\n]*([Dd]isk|[Dd]evice)[^\n]*\([YyNn]/[YyNn]\)[^\n]*: ?$} {
+      # "add a disk to the RMM storage pool? (Y/N)" - and "add another?" once ours is in
+      if {$zdisk ne ""} { if {$disk_sent == 0} { send "Y\r" } else { send "N\r" }
+      } elseif {$env(RW_ZFS) eq "Y"} { handoff "add the empty disk for the ZFS pool"
+      } else { send "N\r" }
+      exp_continue }
   -re {\[A\]dd disks[^\n]*: ?$} {
-      if {$env(RW_ZFS) eq "Y"} { handoff "add the empty disk(s) for the ZFS pool (A), then F" } else { send "F\r" }
+      if {$zdisk ne ""} { if {$disk_sent == 0} { send "A\r" } else { send "F\r" }
+      } elseif {$env(RW_ZFS) eq "Y"} { handoff "add the empty disk(s) for the ZFS pool (A), then F"
+      } else { send "F\r" }
+      exp_continue }
+  -re {(?:[Ee]nter|[Ss]elect|[Tt]ype|[Ss]pecify|[Pp]rovide)\M[^\n]*(?:[Dd]isk|[Dd]evice)[^\n]*: ?$} {
+      # e.g. "Enter disk device to add (e.g. /dev/sdd):" - a yes/no question is not a device prompt
+      if {[regexp {\([YyNn]/[YyNn]\)} $expect_out(0,string)]} { handoff "disk question not known to this script"
+      } elseif {$zdisk ne "" && $disk_sent == 0} {
+        if {$disk_form == 0} { send "$zdisk\r" } else { send "[file tail $zdisk]\r" }
+        set disk_sent 1
+      } else { handoff "disk prompt not known to this script" }
+      exp_continue }
+  -re {\[A\]bort RMM installation[^\n]*: ?$} {
+      # Shown when the pool got no disk. Without --zfs-disk that is a migration: resume.
+      if {$zdisk eq ""} { send "R\r"
+      } elseif {$disk_form == 0} {
+        send_user "\n>>> install-rmm77: $zdisk was not accepted - trying [file tail $zdisk]\n"
+        set disk_form 1; set disk_sent 0; send "T\r"
+      } else {
+        send_user "\n>>> install-rmm77: the installer did not accept $zdisk for the ZFS pool - aborting\n"
+        set zfs_fail 1; send "A\r"
+      }
       exp_continue }
   -re {\[R\]esume RMM installation[^\n]*: ?$}               { send "R\r"; exp_continue }
   -re {Do you want to continue \(Y/N\)[^\n]*: ?$}           { send "Y\r"; exp_continue }
@@ -444,23 +513,43 @@ expect {
   eof
 }
 catch wait result
+if {$zfs_fail} { exit 5 }
 exit [lindex $result 3]
 EXPECT_EOF
   chmod 600 "$exp"
   local inst_dir; inst_dir="$(dirname "$INSTALLER")"
   local from; from=$(( $(wc -l < "$LOG") + 1 ))   # installer output starts after this line
+  local zfs="$ZFS" zdev="$ZFS_DEV" unattended=0
+  [ -t 0 ] || unattended=1
+  if [ "$ZFS_IN_POOL" = "yes" ]; then zfs="N"; zdev=""; fi   # re-run: keep the existing pool as it is
+  [ -n "$zdev" ] && log "ZFS: the installer's storage-pool prompts are answered with $zdev"
   ( cd "$inst_dir" && \
     RW_LOG="$LOG" RW_INSTALLER="$INSTALLER" RW_ACCEPT="$ACCEPT_EULA" RW_VCENTER_ISO="$VCENTER_ISO" \
-    RW_CLOUD_ISO="$CLOUD_ISO" RW_LOG_DAYS="$LOG_DAYS" RW_GUI="$GUI_TYPE" RW_ZFS="$ZFS" RW_NTP="$NTP_SERVER" \
+    RW_CLOUD_ISO="$CLOUD_ISO" RW_LOG_DAYS="$LOG_DAYS" RW_GUI="$GUI_TYPE" RW_ZFS="$zfs" RW_ZFS_DISK="$zdev" \
+    RW_NTP="$NTP_SERVER" RW_UNATTENDED="$unattended" \
     RMM_ADMIN_PASSWORD="$RMM_ADMIN_PASSWORD" expect -f "$exp" )
   local rc=$?
   rm -f "$exp"
+  [ $rc -eq 4 ] && die "The installer asked something this script cannot answer unattended - see the end of $LOG"
+  [ $rc -eq 5 ] && die "The installer did not accept $zdev for the ZFS pool (installation aborted) - see $LOG"
   if [ $rc -ne 0 ] && tail -n +"$from" "$LOG" \
        | grep -E 'Error in (MD5 )?checksums|Error in CRC|is different from|Unable to decompress' >/dev/null; then   # no -q: pipefail
     die "The installer file is damaged (its checksum does not match; nothing was installed) - delete $INSTALLER and run again"
   fi
   [ $rc -eq 0 ] || die "The RackWare installer exited with code $rc - see $LOG and /var/log/rackware/rwadm.log"
   ok "RackWare installer finished"
+  if [ -n "$ZFS_DEV" ]; then check_zfs_pool; fi
+}
+
+# --zfs-disk: the installer must have built the pool on that disk (pool rwzpool at /srv/images).
+check_zfs_pool() {
+  local pools; pools="$(zpool list -H -o name,size 2>/dev/null)"
+  [ -n "$pools" ] || die "No ZFS pool after the install - $ZFS_DEV was not added (see $LOG)"
+  if [ "$(blkid -p -o value -s TYPE "$ZFS_DEV" 2>/dev/null)" != "zfs_member" ] \
+     && ! zpool status 2>/dev/null | grep -qw "$(basename "$ZFS_DEV")"; then
+    die "ZFS pool $(echo "$pools" | awk '{print $1}' | paste -sd,) exists but $ZFS_DEV is not in it (see $LOG)"
+  fi
+  ok "ZFS pool for the DR images: $(echo "$pools" | awk '{print $1" "$2}' | paste -sd,) on $ZFS_DEV"
 }
 
 # ----------------------------- 6. post ---------------------------------------

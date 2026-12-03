@@ -3,6 +3,7 @@
 # optionally a static public IP and a Cloud NAT, the firewall rules (in the network's project),
 # a VM service account, the admin password in Secret Manager, and (optionally) the service
 # account + custom role RackWare uses to auto-provision target VMs in one or more projects.
+# For Disaster Recovery (use_case = "dr") it also attaches an empty disk for the ZFS image pool.
 # The VM installs RackWare by itself at first boot (scripts/rw-gcp-bootstrap.sh).
 
 locals {
@@ -19,6 +20,8 @@ locals {
   net_project = var.network_project != "" ? var.network_project : var.project_id
   ap_sa_id    = var.autoprovision_sa_id != "" ? var.autoprovision_sa_id : "${var.name}-ap"
   ap_projects = var.create_autoprovision_sa ? toset(length(var.autoprovision_projects) > 0 ? var.autoprovision_projects : [var.project_id]) : toset([])
+  dr          = var.use_case == "dr"
+  zfs_device  = "rw-zfs" # the guest sees it as /dev/disk/by-id/google-rw-zfs
 
   # From "RMM GCP Service account and Clouduser creation" (RackWare, v1.0)
   autoprovision_permissions = [
@@ -230,6 +233,27 @@ resource "google_compute_router_nat" "nat" {
   }
 }
 
+# ----------------------------------------------------------------- DR image disk
+# Disaster Recovery only: an empty raw disk that the RackWare installer adds to its ZFS pool
+# (rwzpool, /srv/images) to store the source images. RackWare sizes it at the total used space
+# of the protected servers. Migration needs no extra disk.
+resource "google_compute_disk" "zfs" {
+  count      = local.dr ? 1 : 0
+  name       = "${var.name}-zfs"
+  zone       = var.zone
+  size       = var.dr_disk_gb
+  type       = var.disk_type
+  labels     = var.labels
+  depends_on = [google_project_service.apis]
+
+  lifecycle {
+    precondition {
+      condition     = var.dr_disk_gb >= 10
+      error_message = "use_case = \"dr\" needs dr_disk_gb: the total used space of the POC source servers, in GB (10 or more)."
+    }
+  }
+}
+
 # ----------------------------------------------------------------- the RMM VM
 resource "google_compute_instance" "rmm" {
   name                      = var.name
@@ -246,6 +270,14 @@ resource "google_compute_instance" "rmm" {
       size   = var.disk_size_gb
       type   = var.disk_type
       labels = var.labels
+    }
+  }
+
+  dynamic "attached_disk" {
+    for_each = local.dr ? [1] : []
+    content {
+      source      = google_compute_disk.zfs[0].self_link
+      device_name = local.zfs_device
     }
   }
 
@@ -280,7 +312,8 @@ resource "google_compute_instance" "rmm" {
     rw-accept-eula          = var.accept_eula ? "yes" : "no"
     rw-admin-secret         = google_secret_manager_secret.admin_password.secret_id
     rw-sakey-secret         = var.create_autoprovision_sa ? google_secret_manager_secret.autoprovision_key[0].secret_id : ""
-    rw-clouduser-projects   = join(",", sort(tolist(local.ap_projects))) # one RackWare cloud user per target project
+    rw-clouduser-projects   = join(",", sort(tolist(local.ap_projects)))                   # one RackWare cloud user per target project
+    rw-zfs-disk             = local.dr ? "/dev/disk/by-id/google-${local.zfs_device}" : "" # DR: disk for the ZFS pool
     rw-ntp                  = "metadata.google.internal"
   }
 

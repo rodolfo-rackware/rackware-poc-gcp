@@ -167,7 +167,7 @@ save_license_request() {
 
 show_info() {
   have_state || die "No deployment found in this folder. Run: bash deploy.sh"
-  local lic key cu
+  local lic key cu zfs
   say "RackWare RMM - $(tfo instance_name)  (project $(tfo project_id), zone $(tfo zone))"
   if [ -n "$(tfo public_ip)" ]; then
     echo "  Web console : $(tfo gui_url)   (user: admin; accept the self-signed certificate)"
@@ -176,11 +176,21 @@ show_info() {
   fi
   echo "  Password    : $(gcloud secrets versions access latest --secret="$(tfo admin_password_secret)" --project="$(tfo project_id)" 2>/dev/null || echo '(not readable - check your Secret Manager access)')"
   echo "  SSH         : bash deploy.sh ssh"
+  local poc="GCP migration POC"
+  if [ "$(tfo use_case)" = "dr" ]; then
+    poc="GCP Disaster Recovery POC"
+    zfs="$(guest_attr zfs)"
+    case "$zfs" in
+      ok:*) echo "  DR storage  : ZFS pool ${zfs#ok: }  (source server images; check: sudo -i rw pool show)" ;;
+      "")   echo "  DR storage  : $(tfo dr_disk_gb) GB disk $(tfo instance_name)-zfs, added to the ZFS pool during the install" ;;
+      *)    warn "DR storage: ${zfs#error: }" ;;
+    esac
+  fi
   if lic="$(save_license_request)"; then
     echo
     say "License request file: $PWD/$lic"
     echo "  1. Download it:  cloudshell download $lic   (or use the Cloud Shell menu: Download)"
-    echo "  2. Email it to licensing@rackwareinc.com with your company, contact and 'GCP POC'."
+    echo "  2. Email it to licensing@rackwareinc.com with your company, contact and '$poc'."
     echo "  3. When the license arrives:  bash deploy.sh ssh, copy it to /etc/rackware/, then:"
     echo "        sudo -i rwadm restart all ; sudo -i rw rmm show"
   fi

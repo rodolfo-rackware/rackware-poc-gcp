@@ -39,6 +39,8 @@ SIZES = [("e2-standard-4", "4 vCPU, 16 GB  - POC (recommended)"),
          ("n2-standard-4", "4 vCPU, 16 GB  - faster CPU"),
          ("n2-standard-8", "8 vCPU, 32 GB  - production-like")]
 DISKS = [("200", "200 GB (recommended)"), ("300", "300 GB"), ("500", "500 GB")]
+USE_CASES = [("migration", "Migration            - no extra disk"),
+             ("dr", "Disaster Recovery    - adds a disk for the source server images (ZFS pool)")]
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{2,24}[a-z0-9]$")
 SUBNET_RE = re.compile(r"projects/([^/]+)/regions/([^/]+)/subnetworks/([^/]+)$")
 NETWORK_RE = re.compile(r"projects/([^/]+)/global/networks/([^/]+)$")
@@ -769,31 +771,57 @@ def step_vm():
             S["name"] = n
             sub = 1
         elif sub == 1:
+            u = ui.menu("What is this POC for?", USE_CASES, S.get("use_case", "migration"))
+            if u == BACK:
+                sub = 0; continue
+            S["use_case"] = u
+            if u == "migration":
+                S["dr_disk_gb"] = 0
+            sub = 2 if u == "dr" else 3
+        elif sub == 2:
+            g = ui.input("Disaster Recovery keeps an image of every source server on the RMM, in a ZFS pool on\n"
+                         "an extra disk. RackWare sizes that disk at the total USED space of the source servers.\n\n"
+                         "Total used space of all the POC source servers, in GB (add up the used space of\n"
+                         "their file systems, not the disk sizes; 10 to 65536):",
+                         str(S.get("dr_disk_gb") or ""))
+            if g == BACK:
+                sub = 1; continue
+            g = g.strip().upper().removesuffix("GB").strip()
+            if not g.isdigit() or not 10 <= int(g) <= 65536:
+                ui.msg(f"'{g}' is not a number of GB between 10 and 65536. Example: 500")
+                continue
+            S["dr_disk_gb"] = int(g)
+            sub = 3
+        elif sub == 3:
             m = ui.menu("Size of the RMM VM:", SIZES, S.get("machine_type", "e2-standard-4"))
             if m == BACK:
-                sub = 0; continue
+                sub = 2 if S.get("use_case") == "dr" else 1; continue
             S["machine_type"] = m
-            sub = 2
-        elif sub == 2:
+            sub = 4
+        elif sub == 4:
             d = ui.menu("Size of the boot disk (logs, ISO files, RMM database):", DISKS, str(S.get("disk_size_gb", 200)))
             if d == BACK:
-                sub = 1; continue
+                sub = 3; continue
             S["disk_size_gb"] = int(d)
-            sub = 3
+            sub = 5
         else:
             ui.info(f"Finding the zones of {region} that offer {S['machine_type']} ...")
             zones = zones_offering(p, region, S["machine_type"])
             if not zones:
                 ui.msg(f"{S['machine_type']} is not offered in {region}. Choose another size, or go back and "
                        f"choose a subnet in another region.")
-                sub = 1; continue
+                sub = 3; continue
             z = ui.menu(f"Zone for the RMM VM (region {region}):", [(z, z) for z in zones],
                         S.get("zone") if S.get("zone") in zones else zones[0])
             if z == BACK:
-                sub = 2; continue
+                sub = 4; continue
             ui.info(f"Checking that no VM named {S['name']} exists in {z} ...")
             if gc(["compute", "instances", "describe", S["name"], f"--zone={z}"], project=p, fmt="value(name)"):
                 ui.msg(f"A VM named {S['name']} already exists in {z}. Go back and choose another name.")
+                sub = 0; continue
+            if S.get("use_case") == "dr" and gc(["compute", "disks", "describe", f"{S['name']}-zfs", f"--zone={z}"],
+                                                project=p, fmt="value(name)"):
+                ui.msg(f"A disk named {S['name']}-zfs already exists in {z}. Go back and choose another name.")
                 sub = 0; continue
             S["zone"] = z
             return
@@ -998,6 +1026,11 @@ def summary_text():
     L = []
     L.append(f"Project            : {S['project']}" + (f"   (Shared VPC service project of {S['host']})" if S.get("host") else ""))
     L.append(f"RMM VM             : {S['name']}  {S['machine_type']}  {S['disk_size_gb']} GB  zone {S['zone']}")
+    if S.get("use_case") == "dr":
+        L.append(f"Use case           : Disaster Recovery - extra {S['dr_disk_gb']} GB disk {S['name']}-zfs for the "
+                 f"ZFS image pool")
+    else:
+        L.append("Use case           : Migration (no extra disk)")
     L.append(f"Subnet             : {sub['net']} / {sub['name']}  {sub['cidr']}  "
              + (f"(Shared VPC, host {sub['net_project']})" if sub["shared"] else "(this project)"))
     if S["access"] == "public":
@@ -1016,7 +1049,8 @@ def summary_text():
         L.append("Auto-provisioning  : no")
     L.append("")
     L.append("Created in your project: the VM, its service account, 2 secrets (admin password,")
-    L.append("auto-provisioning key)" + (", a static IP" if S["access"] == "public" else "") + ", and the items above.")
+    L.append("auto-provisioning key)" + (", a static IP" if S["access"] == "public" else "")
+             + (", the DR disk" if S.get("use_case") == "dr" else "") + ", and the items above.")
     L.append("Everything is removed with: bash deploy.sh destroy")
     for n in S.get("notes", []):
         L.append(f"\nNote: {n}")
@@ -1071,6 +1105,7 @@ def write_outputs():
     vals = [
         ("project_id", S["project"]), ("region", sub["region"]), ("zone", S["zone"]), ("name", S["name"]),
         ("machine_type", S["machine_type"]), ("disk_size_gb", S["disk_size_gb"]),
+        ("use_case", S.get("use_case", "migration")), ("dr_disk_gb", S.get("dr_disk_gb", 0)),
         ("network", sub["network"]), ("subnetwork", sub["url"]),
         ("network_project", sub["net_project"] if sub["shared"] else ""),
         ("public_ip", S["access"] == "public"), ("admin_cidrs", S.get("admin_cidrs", [])),
