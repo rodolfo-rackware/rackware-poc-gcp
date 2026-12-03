@@ -505,7 +505,7 @@ def step_welcome():
         "   3. the VM size and zone\n   4. how you reach the RMM (public IP or private)\n"
         "   5. the projects where RackWare may create target VMs (auto-provisioning)\n\n"
         "Nothing is created until you confirm the summary at the end.\n"
-        "The RackWare install then runs by itself (about 25 minutes).",
+        "The RackWare install then runs by itself (about 20 minutes).",
         yes="Start", no="Quit")
     if not ok:
         raise Quit("cancelled")

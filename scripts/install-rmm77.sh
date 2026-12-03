@@ -49,6 +49,7 @@ SKIP_UPDATE="no"
 USE_TMUX="auto"
 CHECK_ONLY="no"
 MIN_FREE_GB=40         # installer 11.3 GB + extraction 12 GB + /opt/rackware 14 GB + ISO 0.7 GB
+DNF_FAST="--setopt=max_parallel_downloads=10"   # dnf default is 3 packages at a time
 
 SR_ISO_NAME="systemrescue-7.01-amd64.iso"
 SR_ISO_SHA256="767c27d42e949bbb34c8a999b35e7665450be476af556e6ad6988a11b9ad4e68"
@@ -241,15 +242,33 @@ running_kernel_is_latest() {
   [ -z "$def" ] || [ "$def" = "$(uname -r)" ]
 }
 
+# The 11 GB installer download does not need the updated OS: start it in the background
+# so it runs during "dnf update" (and continues with -c after the reboot, if one is needed).
+# download() waits for it and resumes or retries in the foreground if it did not finish.
+BG_PID=""
+start_background_download() {
+  [ -n "$INSTALLER_URL" ] && [ -z "$INSTALLER_FILE" ] || return 0
+  local name; name="$(basename "${INSTALLER_URL%%\?*}")"
+  # the full size, so the progress display can show "x of y GB" (works for ftp and https)
+  curl -sIL --max-time 20 "$INSTALLER_URL" 2>/dev/null | tr -d '\r' \
+    | sed -n 's/^[Cc]ontent-[Ll]ength: *\([0-9][0-9]*\)$/\1/p' | tail -1 > "$WORKDIR/.installer-size"
+  wget -q -c -O "$WORKDIR/$name" "$INSTALLER_URL" </dev/null >/dev/null 2>&1 &
+  BG_PID=$!
+  # never leave it running when this script ends early (error, reboot): a re-run resumes it
+  trap '[ -n "$BG_PID" ] && kill "$BG_PID" 2>/dev/null' EXIT
+  log "Downloading the RackWare installer $name in the background, during the OS preparation"
+}
+
 prep() {
   log "STEP 2/6 - Prepare the operating system"
-  dnf -y -q install wget tar ftp curl tmux expect chrony >>"$LOG" 2>&1 || die "dnf install of base tools failed (see $LOG)"
+  dnf -y -q $DNF_FAST install wget tar ftp curl tmux expect chrony >>"$LOG" 2>&1 || die "dnf install of base tools failed (see $LOG)"
   ok "Base tools installed (wget tar ftp curl tmux expect chrony)"
+  start_background_download
   configure_time
 
   if [ "$SKIP_UPDATE" = "no" ]; then
     log "Running 'dnf -y update' (can take several minutes)"
-    dnf -y update >>"$LOG" 2>&1 || die "dnf update failed (see $LOG)"
+    dnf -y $DNF_FAST update >>"$LOG" 2>&1 || die "dnf update failed (see $LOG)"
     ok "Operating system updated"
   else warn "Skipping dnf update (--skip-update)"; fi
 
@@ -276,7 +295,7 @@ prep() {
   if rpm -q "$kdev" >/dev/null 2>&1; then ok "$kdev already installed"
   else
     dnf makecache -q >>"$LOG" 2>&1
-    dnf -y install "$kdev" >>"$LOG" 2>&1 || die "Could not install $kdev (see $LOG)"
+    dnf -y $DNF_FAST install "$kdev" >>"$LOG" 2>&1 || die "Could not install $kdev (see $LOG)"
     ok "$kdev installed"
   fi
 }
@@ -291,6 +310,14 @@ download() {
   elif [ -n "$INSTALLER_URL" ]; then
     local name; name="$(basename "${INSTALLER_URL%%\?*}")"
     INSTALLER="$WORKDIR/$name"
+    if [ -n "$BG_PID" ]; then
+      if kill -0 "$BG_PID" 2>/dev/null; then
+        log "Waiting for the installer download started during the OS preparation ($(du -h "$INSTALLER" 2>/dev/null | cut -f1) so far)"
+      fi
+      if wait "$BG_PID"; then ok "Background download finished"
+      else warn "Background download did not finish - resuming it now"; fi
+      BG_PID=""
+    fi
     if [ -s "$INSTALLER" ] && bash "$INSTALLER" --check >/dev/null 2>&1; then
       ok "Installer already downloaded and verified: $INSTALLER"; return
     fi
@@ -354,7 +381,7 @@ get_admin_password() {
 }
 
 install_rmm() {
-  log "STEP 5/6 - Run the RackWare installer (about 25-35 minutes)"
+  log "STEP 5/6 - Run the RackWare installer (about 10 minutes)"
   get_admin_password
   local exp="$WORKDIR/.rw-answers.exp"
   cat >"$exp" <<'EXPECT_EOF'

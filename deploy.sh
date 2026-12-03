@@ -4,7 +4,7 @@
 #
 #  Run it in Google Cloud Shell (gcloud and Python are there; Terraform is installed
 #  into ./.tools on the first run, because Cloud Shell no longer includes it):
-#     bash deploy.sh            setup wizard, then create the RMM and wait until it is ready (~25 min)
+#     bash deploy.sh            setup wizard, then create the RMM and wait until it is ready (~20 min)
 #     bash deploy.sh plan       setup wizard, then show what would be created (creates nothing)
 #     bash deploy.sh apply      create/update the RMM from terraform.tfvars, without the wizard
 #     bash deploy.sh status     show install progress (safe to run any time)
@@ -116,23 +116,44 @@ guest_attr() {
 # ----------------------------------------------------------------- status / info
 show_status() {
   have_state || die "No deployment found in this folder. Run: bash deploy.sh"
-  local s last="" t0 elapsed
+  local s p pct detail line last="" t0 elapsed tty=0 cols=100
   t0=$(date +%s)
-  say "Waiting for the RackWare install on $(tfo instance_name). It takes about 25 minutes."
+  if [ -t 1 ]; then
+    tty=1; cols=$(tput cols 2>/dev/null || echo 100); [ "$cols" -ge 40 ] || cols=100
+    trap 'echo; exit 130' INT        # Ctrl-C: end the live line before the prompt
+  fi
+  say "Waiting for the RackWare install on $(tfo instance_name). It takes about 20 minutes."
   echo "  (You can close Cloud Shell; the install continues. Check again with: bash deploy.sh status)"
   while :; do
     s="$(guest_attr status)"
+    p="$(guest_attr progress)"     # "<percent>|<what is happening now>", see rw-gcp-bootstrap.sh
+    pct="${p%%|*}"; detail="${p#*|}"
+    [[ "$pct" =~ ^[0-9]+$ ]] || { pct=""; detail=""; }
+    [ "$s" = ready ] && { pct=100; detail=""; }
     elapsed=$(( ($(date +%s) - t0) / 60 ))
-    if [ "$s" != "$last" ] && [ -n "$s" ]; then echo "  [$(date +%H:%M)] $s"; last="$s"; fi
+    if [ -n "$s" ]; then
+      line="[$(date +%H:%M)] ${pct:+$(printf '%3d%%' "$pct")  }${s% (about*}${detail:+ | $detail}"
+      if [ "$tty" = 1 ]; then
+        # one live line per step: refreshed in place, a new line when the step changes
+        [ -n "$last" ] && [ "$s" != "$last" ] && echo
+        printf '\r\033[K  %s' "${line:0:$((cols - 3))}"
+      elif [ "$s" != "$last" ]; then
+        echo "  $line"
+      fi
+      last="$s"
+    fi
     case "$s" in
-      ready) echo; show_info; return 0 ;;
-      error*) echo; die "The install reported an error. Look at the logs with: bash deploy.sh ssh  then  sudo tail -50 /var/log/rackware-gcp-bootstrap.log" ;;
+      ready) [ "$tty" = 1 ] && echo; echo; show_info; return 0 ;;
+      error*) [ "$tty" = 1 ] && echo; echo; die "The install reported an error. Look at the logs with: bash deploy.sh ssh  then  sudo tail -50 /var/log/rackware-gcp-bootstrap.log" ;;
     esac
     if [ "$elapsed" -ge 15 ] && [ -z "$s" ]; then
       die "The VM reports no progress after 15 minutes. It may have no Internet access (Cloud NAT/proxy) or the guest agent is blocked. Check: bash deploy.sh ssh  then  sudo tail -50 /var/log/rackware-gcp-bootstrap.log"
     fi
-    [ "$elapsed" -ge 90 ] && die "Still not ready after 90 minutes. Check: bash deploy.sh ssh  then  sudo tail -50 /var/log/rackware-gcp-bootstrap.log"
-    sleep 30
+    if [ "$elapsed" -ge 90 ]; then
+      [ "$tty" = 1 ] && echo
+      die "Still not ready after 90 minutes. Check: bash deploy.sh ssh  then  sudo tail -50 /var/log/rackware-gcp-bootstrap.log"
+    fi
+    sleep 15
   done
 }
 

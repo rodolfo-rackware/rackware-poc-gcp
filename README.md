@@ -6,7 +6,7 @@ This package creates a RackWare Management Module (RMM) in your Google Cloud org
 - The zip from your RackWare contact. Version packages (`rackware-rmm-gcp-poc-<version>.zip`) already include the RackWare software download; with a package that does not, the wizard asks for the download link (`ftp://...rackware-v7.7.x-x86_64.sh`) from your RackWare contact.
 - **Owner** on the project where the RMM will run. The wizard checks this.
 - For a Shared VPC: permission to use the subnet (Compute Network User). If you can't create firewall rules or Cloud NAT in the host project, the wizard writes the request for your network team.
-- About **25 minutes**. Most of it is the automatic install, and you can close the browser meanwhile.
+- About **20 minutes**. Most of it is the automatic install, and you can close the browser meanwhile.
 
 ## Deploy
 1. Open **Google Cloud Shell** (the `>_` icon at the top of the Google Cloud console).
@@ -29,7 +29,7 @@ This package creates a RackWare Management Module (RMM) in your Google Cloud org
 | 6. Auto-provisioning | Projects where RackWare may create target VMs | Your rights to grant roles in them; Compute Network User on the Shared VPC host |
 | Summary | **Deploy** or go Back | – |
 
-Then wait for `ready`. The script shows the web console address, the `admin` password and the **license request file**.
+Then wait for `ready`. Each install step shows an estimated percentage and what the VM is doing now (for example the installer download in GB), refreshed every 15 seconds. At the end the script shows the web console address, the `admin` password and the **license request file**.
 
 `bash deploy.sh plan` runs the same wizard and only shows what would be created.
 
