@@ -546,7 +546,20 @@ EXPECT_EOF
   fi
   [ $rc -eq 0 ] || die "The RackWare installer exited with code $rc - see $LOG and /var/log/rackware/rwadm.log"
   ok "RackWare installer finished"
+  fix_permissions
   if [ -n "$ZFS_DEV" ]; then check_zfs_pool; fi
+}
+
+# Permissions the RMM needs after the installer (RackWare field fix for v7.7). /dev/null gets
+# its default 0666 back at every boot; the other paths keep these modes.
+fix_permissions() {
+  local cmd failed=0
+  for cmd in "chmod -R 777 /opt/rackware/data/" "chmod o+w /dev/null" \
+             "chmod -R 0775 /var/log/rackware/" "chmod -R 0775 /opt/rackware/vendor/python"; do
+    if ${cmd} 2>>"$LOG"; then echo "    $cmd" >>"$LOG"; else warn "Failed: $cmd"; failed=1; fi
+  done
+  [ $failed -eq 0 ] && ok "RMM permissions set (/opt/rackware/data, /dev/null, /var/log/rackware, vendor/python)"
+  return 0
 }
 
 # --zfs-disk: the installer must have built the pool on that disk (pool rwzpool at /srv/images).
