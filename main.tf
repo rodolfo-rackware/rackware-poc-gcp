@@ -207,6 +207,22 @@ resource "google_compute_firewall" "admin" {
   depends_on = [google_project_service.apis]
 }
 
+# Web console open to the whole Internet (open_web_console): HTTPS only, never SSH.
+resource "google_compute_firewall" "web" {
+  count         = var.create_firewall && var.public_ip && var.open_web_console ? 1 : 0
+  project       = local.net_project
+  name          = "${local.tag}-web"
+  network       = var.network
+  direction     = "INGRESS"
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = [local.tag]
+  allow {
+    protocol = "tcp"
+    ports    = ["443"]
+  }
+  depends_on = [google_project_service.apis]
+}
+
 # Outbound Internet for a VM without public IP (RackWare download, OS updates).
 resource "google_compute_router" "nat" {
   count   = var.create_nat ? 1 : 0
@@ -322,6 +338,7 @@ resource "google_compute_instance" "rmm" {
     google_secret_manager_secret_iam_member.vm_admin_password,
     google_secret_manager_secret_iam_member.vm_autoprovision_key,
     google_compute_firewall.iap,
+    google_compute_firewall.web,
     google_compute_router_nat.nat,
   ]
 }

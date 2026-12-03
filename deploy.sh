@@ -171,6 +171,9 @@ show_info() {
   say "RackWare RMM - $(tfo instance_name)  (project $(tfo project_id), zone $(tfo zone))"
   if [ -n "$(tfo public_ip)" ]; then
     echo "  Web console : $(tfo gui_url)   (user: admin; accept the self-signed certificate)"
+    if [ "$(tfo web_console_open)" = "true" ]; then
+      echo "                open to the whole Internet (port 443) - remove the POC with 'bash deploy.sh destroy' when it ends"
+    fi
   else
     echo "  Web console : https://$(tfo internal_ip)/  from your VPN/Interconnect (no public IP; user: admin)"
   fi

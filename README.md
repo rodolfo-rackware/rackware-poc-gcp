@@ -25,7 +25,7 @@ This package creates a RackWare Management Module (RMM) in your Google Cloud org
 | 1. Project | Any project you can see, with its folder. A search box appears when you have many projects. | Billing, your permissions, and the org policies that would block the RMM (Shielded VM, trusted images, external IPs, service-account keys, locations) |
 | 2. Network | Your project's own subnets **and** the Shared VPC subnets shared with you | Subnets restricted by policy are hidden |
 | 3. VM | Name; use case **Migration** or **Disaster Recovery** (DR asks the total used space of the source servers); size (4 vCPU/16 GB by default), boot disk, and zone | Zones that offer that size; names of the VM and DR disk not already used |
-| 4. Access | **Public IP** (web console open only to your IP addresses) or **no public IP** (IAP tunnel, VPN, Interconnect) | Without a public IP: whether a Cloud NAT exists; it offers to create one |
+| 4. Access | **Public IP** or **no public IP** (IAP tunnel, VPN, Interconnect). With a public IP, who may open the web console: **only your IP addresses** (web console and SSH), **anyone on the Internet** (port 443 only, like RackWare's Marketplace RMM; SSH stays IAP-only), or **nobody directly** (IAP tunnel) | Without a public IP: whether a Cloud NAT exists; it offers to create one |
 | 5. Firewall | Create the 22/443 rules, or leave them to your network team | Whether you can create rules in the network's project (the host project for a Shared VPC) |
 | 6. Auto-provisioning | Projects where RackWare may create target VMs | Your rights to grant roles in them; Compute Network User on the Shared VPC host |
 | Summary | **Deploy** or go Back | – |
@@ -52,7 +52,7 @@ Then wait for `ready`. Each install step shows an estimated percentage and what 
 | VM `<name>` | RMM project | Rocky Linux 8, Secure Boot off, on the subnet you chose |
 | Disk `<name>-zfs` | RMM project | Only for Disaster Recovery: empty disk, sized at the total used space of the source servers, attached to the VM. During the install the RackWare installer adds it to its ZFS pool `rwzpool` (`/srv/images`), where the source images are kept. Check with `sudo -i rw pool show`. |
 | Static public IP `<name>-ip` | RMM project | Only with "Public IP" |
-| Firewall rules `<name>-<id>-iap` / `-admin` | Network's project (host for a Shared VPC) | tcp 22/443 from Google IAP (`35.235.240.0/20`) and from your IPs |
+| Firewall rules `<name>-<id>-iap` / `-admin` / `-web` | Network's project (host for a Shared VPC) | tcp 22/443 from Google IAP (`35.235.240.0/20`) and from your IPs; with "anyone on the Internet", `-web` allows tcp 443 only from `0.0.0.0/0` |
 | Cloud NAT `<name>-<id>-nat` + router | Network's project | Only if you asked for it (no public IP, no existing NAT) |
 | Service account `<name>-vm` | RMM project | Identity of the VM; can only read its two secrets and write logs |
 | Secrets | RMM project | `<name>-admin-password`, `<name>-autoprovision-key` |
@@ -75,7 +75,7 @@ Copy `terraform.tfvars.example` to `terraform.tfvars`, edit it, and run `bash de
 - **"The installer did not accept ... for the ZFS pool" (DR).** The DR disk was not added to the RackWare pool. Run `bash deploy.sh ssh` and send `/root/rackware-install/install-rmm77-*.log` to your RackWare contact. To retry, run `bash deploy.sh destroy`, then `bash deploy.sh` again.
 - **The DR images pool is full.** RackWare warns below 15 % free and stops image syncs below 5 %. Add another empty disk to the VM, then run `sudo -i rwadm zfs configure` on the RMM to add it to the pool (a pool can grow, not shrink).
 - **Install error.** Run `bash deploy.sh ssh`, then `sudo tail -50 /var/log/rackware-gcp-bootstrap.log` and look in `/root/rackware-install/install-rmm77-*.log`.
-- **The web console does not open.** Check that the IP you entered is the one https://ifconfig.me shows, and that the firewall rules exist (see `network-team-requests.txt`).
+- **The web console does not open.** Check that the IP you entered is the one https://ifconfig.me shows, and that the firewall rules exist (see `network-team-requests.txt`). If you chose "nobody directly", use the IAP tunnel command from `bash deploy.sh info`. Don't switch on "Allow HTTP/HTTPS traffic" on the VM: in the default network that opens ports 80 and 443 to everyone through `default-allow-http(s)`. To open the console to the Internet, run `bash deploy.sh` again with that choice, which opens port 443 only.
 - **No dialog boxes, or the screen looks broken.** whiptail could not be installed or the window is too small; the numbered text menus work the same way. Force them with `RW_PLAIN=1 bash deploy.sh`.
 - **"Could not download Terraform".** The shell cannot reach releases.hashicorp.com. Use Cloud Shell, or install Terraform yourself.
 - **Keep this folder.** It holds the Terraform state used by `info` and `destroy`. Re-running `bash deploy.sh` here re-applies the same settings; to start over, run `destroy` first.
