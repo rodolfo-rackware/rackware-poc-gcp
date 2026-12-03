@@ -42,6 +42,14 @@ output "ssh_command" {
   value = "gcloud compute ssh ${google_compute_instance.rmm.name} --zone=${var.zone} --project=${var.project_id} --tunnel-through-iap"
 }
 
+output "use_case" {
+  value = var.use_case
+}
+
+output "dr_disk_gb" {
+  value = local.dr ? var.dr_disk_gb : 0
+}
+
 output "autoprovision_sa_email" {
   value = var.create_autoprovision_sa ? google_service_account.autoprovision[0].email : ""
 }

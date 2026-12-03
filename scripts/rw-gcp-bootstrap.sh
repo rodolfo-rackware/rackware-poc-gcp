@@ -223,10 +223,13 @@ done
 
 RW_INSTALLER_URL="$(md rw-installer-url)"; export RW_INSTALLER_URL
 NTP="$(md rw-ntp)"; NTP="${NTP:-pool.ntp.org}"
+ZFS_ARGS=()
+ZFS_DISK="$(md rw-zfs-disk)"          # Disaster Recovery: empty disk for the RackWare ZFS image pool
+[ -n "$ZFS_DISK" ] && ZFS_ARGS=(--zfs-disk "$ZFS_DISK")
 
 status "STEP 1/6 - starting"
 bash "$DIR/install-rmm77.sh" --workdir "$DIR" --accept-eula --admin-password-file "$DIR/.adminpw" \
-     --no-cloud-iso --ntp "$NTP" --yes --no-tmux &
+     --no-cloud-iso --ntp "$NTP" "${ZFS_ARGS[@]}" --yes --no-tmux </dev/null &
 pid=$!
 last=""; since=$(date +%s)
 while kill -0 "$pid" 2>/dev/null; do
@@ -247,6 +250,9 @@ wait "$pid"; rc=$?
 case $rc in
   0)
     rm -f "$DIR/.adminpw"
+    if [ -n "$ZFS_DISK" ]; then
+      ga zfs "ok: $(zpool list -H -o name,size 2>/dev/null | awk '{print $1" "$2}' | paste -sd, -) on $(readlink -f "$ZFS_DISK")"
+    fi
     touch "$DONE"
     publish_license_request
     publish_progress 97 "final reboot, about 1 minute"
@@ -257,6 +263,8 @@ case $rc in
     publish_progress 35 "about 2 minutes"
     status "rebooting after the OS update - the install continues automatically" ;;
   *)
-    status "error: install failed (exit $rc) - see /root/rackware-install/*.log on the VM" ;;
+    why="$(grep -h '^ERROR:' "$log" 2>/dev/null | tail -1 | sed 's/^ERROR: *//' | cut -c1-200)"
+    case "$why" in *ZFS*|*zfs*) ga zfs "error: $why" ;; esac
+    status "error: install failed (exit $rc)${why:+: $why} - see /root/rackware-install/*.log on the VM" ;;
 esac
 exit 0

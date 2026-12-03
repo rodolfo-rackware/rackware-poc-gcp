@@ -6,6 +6,7 @@ This package creates a RackWare Management Module (RMM) in your Google Cloud org
 - The zip from your RackWare contact. Version packages (`rackware-rmm-gcp-poc-<version>.zip`) already include the RackWare software download; with a package that does not, the wizard asks for the download link (`ftp://...rackware-v7.7.x-x86_64.sh`) from your RackWare contact.
 - **Owner** on the project where the RMM will run. The wizard checks this.
 - For a Shared VPC: permission to use the subnet (Compute Network User). If you can't create firewall rules or Cloud NAT in the host project, the wizard writes the request for your network team.
+- For a **Disaster Recovery** POC: the total **used** space of the POC source servers, in GB (add up the used space of their file systems). The RMM gets an extra disk of that size for the source images. A migration POC needs nothing extra.
 - About **20 minutes**. Most of it is the automatic install, and you can close the browser meanwhile.
 
 ## Deploy
@@ -23,7 +24,7 @@ This package creates a RackWare Management Module (RMM) in your Google Cloud org
 | RackWare software | Nothing with a version package; otherwise paste the download link from RackWare | That the download works |
 | 1. Project | Any project you can see, with its folder. A search box appears when you have many projects. | Billing, your permissions, and the org policies that would block the RMM (Shielded VM, trusted images, external IPs, service-account keys, locations) |
 | 2. Network | Your project's own subnets **and** the Shared VPC subnets shared with you | Subnets restricted by policy are hidden |
-| 3. VM | Name, size (4 vCPU/16 GB by default), disk, and zone | Zones that offer that size; name not already used |
+| 3. VM | Name; use case **Migration** or **Disaster Recovery** (DR asks the total used space of the source servers); size (4 vCPU/16 GB by default), boot disk, and zone | Zones that offer that size; names of the VM and DR disk not already used |
 | 4. Access | **Public IP** (web console open only to your IP addresses) or **no public IP** (IAP tunnel, VPN, Interconnect) | Without a public IP: whether a Cloud NAT exists; it offers to create one |
 | 5. Firewall | Create the 22/443 rules, or leave them to your network team | Whether you can create rules in the network's project (the host project for a Shared VPC) |
 | 6. Auto-provisioning | Projects where RackWare may create target VMs | Your rights to grant roles in them; Compute Network User on the Shared VPC host |
@@ -39,7 +40,7 @@ Then wait for `ready`. Each install step shows an estimated percentage and what 
 | Show address, password, license file again | `bash deploy.sh info` |
 | Follow the install | `bash deploy.sh status` |
 | SSH to the RMM | `bash deploy.sh ssh` |
-| Get a license | Email the `rwlicense_preinstall_*` file to licensing@rackwareinc.com |
+| Get a license | Email the `rwlicense_preinstall_*` file to licensing@rackwareinc.com, saying whether it is a migration or a Disaster Recovery POC |
 | Apply the license | `bash deploy.sh ssh`, copy the license file to `/etc/rackware/`, then `sudo -i rwadm restart all` |
 | Let RMM create target VMs (auto-provisioning) | Nothing to do: within 2 minutes after the license is applied, the RMM adds the RackWare cloud user by itself (`rw clouduser add ... -p gcp`), named **GCP**, or **GCP-&lt;project&gt;** with several target projects. `bash deploy.sh info` shows it. |
 | Web console without public IP | `gcloud compute start-iap-tunnel <vm> 443 --local-host-port=localhost:8443 --zone=<zone> --project=<project>`, then open https://localhost:8443 (`bash deploy.sh info` prints the exact command) |
@@ -49,6 +50,7 @@ Then wait for `ready`. Each install step shows an estimated percentage and what 
 | Resource | Where | Details |
 |---|---|---|
 | VM `<name>` | RMM project | Rocky Linux 8, Secure Boot off, on the subnet you chose |
+| Disk `<name>-zfs` | RMM project | Only for Disaster Recovery: empty disk, sized at the total used space of the source servers, attached to the VM. During the install the RackWare installer adds it to its ZFS pool `rwzpool` (`/srv/images`), where the source images are kept. Check with `sudo -i rw pool show`. |
 | Static public IP `<name>-ip` | RMM project | Only with "Public IP" |
 | Firewall rules `<name>-<id>-iap` / `-admin` | Network's project (host for a Shared VPC) | tcp 22/443 from Google IAP (`35.235.240.0/20`) and from your IPs |
 | Cloud NAT `<name>-<id>-nat` + router | Network's project | Only if you asked for it (no public IP, no existing NAT) |
@@ -70,6 +72,8 @@ Copy `terraform.tfvars.example` to `terraform.tfvars`, edit it, and run `bash de
 - **"Could not create a key".** Your organization blocks service-account keys (`iam.disableServiceAccountKeyCreation`). Ask your admin for an exception on this project and run `bash deploy.sh` again; nothing else is affected.
 - **No progress for 15 minutes with no public IP.** The VM can't reach the Internet. Check the Cloud NAT, proxy or firewall appliance.
 - **No cloud user 5 minutes after licensing.** Run `bash deploy.sh ssh`, then `sudo grep clouduser /var/log/rackware-gcp-bootstrap.log` for the reason. Add it yourself in the web console: **Configuration → Clouduser → Add**, Provider **Google**, GCP Service File **File path on RMM** = `/root/rackware-gcp-autoprovision.json`, Project ID = the target project.
+- **"The installer did not accept ... for the ZFS pool" (DR).** The DR disk was not added to the RackWare pool. Run `bash deploy.sh ssh` and send `/root/rackware-install/install-rmm77-*.log` to your RackWare contact. To retry, run `bash deploy.sh destroy`, then `bash deploy.sh` again.
+- **The DR images pool is full.** RackWare warns below 15 % free and stops image syncs below 5 %. Add another empty disk to the VM, then run `sudo -i rwadm zfs configure` on the RMM to add it to the pool (a pool can grow, not shrink).
 - **Install error.** Run `bash deploy.sh ssh`, then `sudo tail -50 /var/log/rackware-gcp-bootstrap.log` and look in `/root/rackware-install/install-rmm77-*.log`.
 - **The web console does not open.** Check that the IP you entered is the one https://ifconfig.me shows, and that the firewall rules exist (see `network-team-requests.txt`).
 - **No dialog boxes, or the screen looks broken.** whiptail could not be installed or the window is too small; the numbered text menus work the same way. Force them with `RW_PLAIN=1 bash deploy.sh`.
