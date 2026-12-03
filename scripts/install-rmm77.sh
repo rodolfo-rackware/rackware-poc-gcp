@@ -11,8 +11,9 @@
 #                    permissive, reboots if a new kernel was installed (re-run
 #                    the script after the reboot), installs kernel-devel that
 #                    matches the running kernel
-#    3. download   - downloads the RackWare installer (or uses a local copy) and
-#                    verifies its built-in MD5 checksum
+#    3. download   - downloads the RackWare installer (or uses a local copy); it
+#                    starts in the background during step 2. Its built-in MD5
+#                    checksum is verified by the installer itself in step 5
 #    4. iso        - optionally pre-stages the SystemRescue 7.01 ISO in /opt/iso
 #                    (the installer's own SourceForge download can take hours)
 #    5. install    - runs the official RackWare installer and answers every
@@ -310,29 +311,35 @@ download() {
   elif [ -n "$INSTALLER_URL" ]; then
     local name; name="$(basename "${INSTALLER_URL%%\?*}")"
     INSTALLER="$WORKDIR/$name"
+    local fetched=no
     if [ -n "$BG_PID" ]; then
       if kill -0 "$BG_PID" 2>/dev/null; then
         log "Waiting for the installer download started during the OS preparation ($(du -h "$INSTALLER" 2>/dev/null | cut -f1) so far)"
       fi
-      if wait "$BG_PID"; then ok "Background download finished"
+      if wait "$BG_PID"; then ok "Background download finished"; fetched=yes
       else warn "Background download did not finish - resuming it now"; fi
       BG_PID=""
     fi
-    if [ -s "$INSTALLER" ] && bash "$INSTALLER" --check >/dev/null 2>&1; then
-      ok "Installer already downloaded and verified: $INSTALLER"; return
+    if [ "$fetched" = no ]; then
+      # -c resumes a partial file and returns at once when the file is already complete
+      log "Downloading $name (about 11 GB) - the URL is not written to the log"
+      local prog=(); [ -t 1 ] && prog=(--show-progress)
+      wget -q "${prog[@]}" -c -O "$INSTALLER" "$INSTALLER_URL" \
+        || die "Download failed. Check the URL/credentials RackWare gave you."
     fi
-    log "Downloading $name (about 11 GB) - the URL is not written to the log"
-    local prog=(); [ -t 1 ] && prog=(--show-progress)
-    wget -q "${prog[@]}" -c -O "$INSTALLER" "$INSTALLER_URL" \
-      || die "Download failed. Check the URL/credentials RackWare gave you."
+    local want; want="$(cat "$WORKDIR/.installer-size" 2>/dev/null)"
+    if [[ "$want" =~ ^[0-9]+$ ]] && [ "$(stat -c %s "$INSTALLER")" -ne "$want" ]; then
+      die "The installer is $(stat -c %s "$INSTALLER") bytes, the server says $want - delete $INSTALLER and run again"
+    fi
   else
     INSTALLER="$(ls -1t "$WORKDIR"/rackware-v7*.sh 2>/dev/null | head -1)"
     [ -n "$INSTALLER" ] || die "no installer: use --installer-url URL or --installer FILE"
   fi
   chmod 755 "$INSTALLER"
-  log "Verifying installer checksum (about 1 minute)"
-  bash "$INSTALLER" --check >>"$LOG" 2>&1 || die "Installer checksum FAILED - delete $INSTALLER and download again"
-  ok "Installer verified: $INSTALLER ($(du -h "$INSTALLER" | cut -f1))"
+  # No separate checksum run here: the RackWare installer verifies the whole file itself
+  # before it unpacks anything (about 1 minute for 11 GB), so a check here only doubled
+  # that time. A damaged file stops the installer before any change; install_rmm says so.
+  ok "Installer ready: $INSTALLER ($(du -h "$INSTALLER" | cut -f1)) - its checksum is verified when it starts"
 }
 
 # ----------------------------- 4. iso ----------------------------------------
@@ -441,12 +448,17 @@ exit [lindex $result 3]
 EXPECT_EOF
   chmod 600 "$exp"
   local inst_dir; inst_dir="$(dirname "$INSTALLER")"
+  local from; from=$(( $(wc -l < "$LOG") + 1 ))   # installer output starts after this line
   ( cd "$inst_dir" && \
     RW_LOG="$LOG" RW_INSTALLER="$INSTALLER" RW_ACCEPT="$ACCEPT_EULA" RW_VCENTER_ISO="$VCENTER_ISO" \
     RW_CLOUD_ISO="$CLOUD_ISO" RW_LOG_DAYS="$LOG_DAYS" RW_GUI="$GUI_TYPE" RW_ZFS="$ZFS" RW_NTP="$NTP_SERVER" \
     RMM_ADMIN_PASSWORD="$RMM_ADMIN_PASSWORD" expect -f "$exp" )
   local rc=$?
   rm -f "$exp"
+  if [ $rc -ne 0 ] && tail -n +"$from" "$LOG" \
+       | grep -E 'Error in (MD5 )?checksums|Error in CRC|is different from|Unable to decompress' >/dev/null; then   # no -q: pipefail
+    die "The installer file is damaged (its checksum does not match; nothing was installed) - delete $INSTALLER and run again"
+  fi
   [ $rc -eq 0 ] || die "The RackWare installer exited with code $rc - see $LOG and /var/log/rackware/rwadm.log"
   ok "RackWare installer finished"
 }
