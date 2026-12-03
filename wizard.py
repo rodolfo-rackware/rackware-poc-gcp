@@ -39,6 +39,9 @@ SIZES = [("e2-standard-4", "4 vCPU, 16 GB  - POC (recommended)"),
          ("n2-standard-4", "4 vCPU, 16 GB  - faster CPU"),
          ("n2-standard-8", "8 vCPU, 32 GB  - production-like")]
 DISKS = [("200", "200 GB (recommended)"), ("300", "300 GB"), ("500", "500 GB")]
+WEB_ACCESS = [("ips", "Only my IP addresses  - web console and SSH from the addresses you enter (recommended)"),
+              ("internet", "Anyone on the Internet - web console only (port 443), protected by the admin password"),
+              ("iap", "Nobody directly        - only through a Google IAP tunnel from a PC with gcloud")]
 USE_CASES = [("migration", "Migration            - no extra disk"),
              ("dr", "Disaster Recovery    - adds a disk for the source server images (ZFS pool)")]
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{2,24}[a-z0-9]$")
@@ -847,7 +850,7 @@ def step_access():
     ext_ok = list_allows(S.get("ext_ip_policy", {}), future_vm) is not False
     items = []
     if ext_ok:
-        items.append(("public", "Public IP - the web console opens only for the IP addresses you give (simplest)"))
+        items.append(("public", "Public IP - on the next screen you choose who may open the web console (simplest)"))
     items.append(("private", "No public IP - reach the RMM through an IAP tunnel, VPN or Interconnect"))
     text = "How will you reach the RMM web console?"
     if not ext_ok:
@@ -861,23 +864,50 @@ def step_access():
             S["access"] = a
             sub_step = 1
         elif sub_step == 1 and S["access"] == "public":
-            v = ui.input("Public IP address(es) allowed to open the web console and SSH, comma separated.\n"
-                         "Find yours at https://ifconfig.me on your PC. Ranges like 203.0.113.0/24 are fine.\n"
-                         "Leave empty to allow only the Google IAP tunnel.", ",".join(S.get("admin_cidrs", [])))
-            if v == BACK:
+            w = ui.menu("Who may open the RMM web console (https://<public IP>/)?", WEB_ACCESS,
+                        S.get("web_access", "ips"))
+            if w == BACK:
                 sub_step = 0; continue
+            if w == "internet" and not ui.yesno(
+                    "The RackWare login page will be reachable from the whole Internet (TCP 443 only).\n"
+                    "Anyone who finds the address can try to log in; only the admin password protects it.\n"
+                    "SSH stays closed to the Internet (Google IAP only).\n\n"
+                    "Fine for a short POC. Delete the RMM (bash deploy.sh destroy) when the POC ends.",
+                    yes="Open it", no="Back", default_no=True):
+                continue
+            S["web_access"] = w
+            S["open_web_console"] = w == "internet"
+            S["create_nat"] = False
+            S["egress"] = "public IP"
+            if w == "ips":
+                sub_step = 2; continue
+            S["admin_cidrs"] = []
+            return
+        elif sub_step == 2:
+            v = ui.input("Public IP address(es) allowed to open the web console and SSH, comma separated.\n"
+                         "Find yours at https://ifconfig.me on your PC. Ranges like 203.0.113.0/24 are fine.",
+                         ",".join(S.get("admin_cidrs", [])))
+            if v == BACK:
+                sub_step = 1; continue
             try:
                 cidrs = [str(ipaddress.IPv4Network(x.strip() if "/" in x else x.strip() + "/32", strict=False))
                          for x in v.split(",") if x.strip()]
             except ValueError as e:
                 ui.msg(f"Not a valid IPv4 address or range: {e}")
                 continue
+            if not cidrs:
+                ui.msg("Enter at least one IP address (from https://ifconfig.me), or go Back and choose "
+                       "another option.")
+                continue
+            if "0.0.0.0/0" in cidrs:
+                ui.msg("0.0.0.0/0 would also open SSH to the whole Internet. Go Back and choose "
+                       "'Anyone on the Internet' instead: it opens the web console only.")
+                continue
             S["admin_cidrs"] = cidrs
-            S["create_nat"] = False
-            S["egress"] = "public IP"
             return
         else:
             S["admin_cidrs"] = []
+            S["open_web_console"], S["web_access"] = False, "private"
             ui.info(f"Checking Internet access (Cloud NAT) for {sub['name']} in {sub['region']} ...")
             routers = gc(["compute", "routers", "list", f"--filter=region:{sub['region']}"], project=sub["net_project"])
             if routers is not None and nat_covers(routers, sub["network"], sub["url"]):
@@ -912,11 +942,14 @@ def step_firewall():
     ui.step = "5/6 Firewall"
     p, sub = S["project"], S["subnet"]
     tag = f"{S['name']}-{uid(p)}"
-    rules = [(f"{tag}-iap", IAP_RANGE, "SSH and web console through Google IAP, no Internet exposure")]
+    rules = [(f"{tag}-iap", IAP_RANGE, "tcp:22,443", "SSH and web console through Google IAP, no Internet exposure")]
     if S.get("admin_cidrs"):
-        rules.append((f"{tag}-admin", ", ".join(S["admin_cidrs"]), "web console and SSH from your IP addresses"))
-    desc = "\n".join(f"  {n}\n      allow tcp:22,443 from {src} to VMs with network tag '{tag}'\n      ({why})"
-                     for n, src, why in rules)
+        rules.append((f"{tag}-admin", ", ".join(S["admin_cidrs"]), "tcp:22,443",
+                      "web console and SSH from your IP addresses"))
+    if S.get("open_web_console"):
+        rules.append((f"{tag}-web", "0.0.0.0/0", "tcp:443", "web console from the whole Internet"))
+    desc = "\n".join(f"  {n}\n      allow {ports} from {src} to VMs with network tag '{tag}'\n      ({why})"
+                     for n, src, ports, why in rules)
     ui.info(f"Checking whether you can create firewall rules in {sub['net_project']} ...")
     can = test_perms(sub["net_project"], ["compute.firewalls.create"])
     where = f"network {sub['net']} in project {sub['net_project']}"
@@ -1034,8 +1067,11 @@ def summary_text():
     L.append(f"Subnet             : {sub['net']} / {sub['name']}  {sub['cidr']}  "
              + (f"(Shared VPC, host {sub['net_project']})" if sub["shared"] else "(this project)"))
     if S["access"] == "public":
-        L.append(f"Access             : public IP; web console/SSH open for "
-                 + (", ".join(S["admin_cidrs"]) if S["admin_cidrs"] else "nobody (IAP tunnel only)"))
+        if S.get("open_web_console"):
+            L.append("Access             : public IP; web console (443) open to the WHOLE INTERNET; SSH through IAP")
+        else:
+            L.append(f"Access             : public IP; web console/SSH open for "
+                     + (", ".join(S["admin_cidrs"]) if S["admin_cidrs"] else "nobody (IAP tunnel only)"))
     else:
         L.append("Access             : no public IP (IAP tunnel, VPN or Interconnect)")
     L.append(f"Internet (install) : {S['egress']}")
@@ -1109,6 +1145,7 @@ def write_outputs():
         ("network", sub["network"]), ("subnetwork", sub["url"]),
         ("network_project", sub["net_project"] if sub["shared"] else ""),
         ("public_ip", S["access"] == "public"), ("admin_cidrs", S.get("admin_cidrs", [])),
+        ("open_web_console", bool(S.get("open_web_console")) and S["access"] == "public"),
         ("create_firewall", S["create_firewall"]), ("create_nat", S.get("create_nat", False)),
         ("create_autoprovision_sa", bool(S["ap_projects"])), ("autoprovision_projects", S["ap_projects"]),
         ("network_user_project", S.get("network_user") or ""), ("accept_eula", True),

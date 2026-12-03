@@ -23,7 +23,11 @@ output "gui_url" {
 }
 
 output "web_console_public" {
-  value = var.public_ip && length(var.admin_cidrs) > 0
+  value = var.public_ip && (length(var.admin_cidrs) > 0 || var.open_web_console)
+}
+
+output "web_console_open" {
+  value = var.public_ip && var.open_web_console
 }
 
 output "iap_tunnel_command" {

@@ -104,6 +104,12 @@ variable "admin_cidrs" {
   default     = []
 }
 
+variable "open_web_console" {
+  description = "Open the web console (TCP 443 only) to the whole Internet (0.0.0.0/0), like RackWare's Marketplace RMM. SSH stays limited to IAP and admin_cidrs. Only used with public_ip."
+  type        = bool
+  default     = false
+}
+
 variable "create_firewall" {
   description = "Create the firewall rules (IAP range and admin_cidrs). false = the network team creates them."
   type        = bool

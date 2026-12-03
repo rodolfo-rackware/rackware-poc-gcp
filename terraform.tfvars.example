@@ -26,7 +26,8 @@ subnetwork = ""
 # network_project = "HOST"
 
 public_ip       = true
-admin_cidrs     = []      # e.g. ["203.0.113.10/32"]
+admin_cidrs     = []      # e.g. ["203.0.113.10/32"]: web console and SSH from these addresses
+open_web_console = false  # true = web console (443 only) open to the whole Internet; [] + false = IAP tunnel only
 create_firewall = true    # false = your network team creates the rules
 create_nat      = false   # true = create a Cloud NAT (needed when public_ip = false and no other Internet path)
 
