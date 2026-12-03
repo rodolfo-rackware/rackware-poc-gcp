@@ -280,6 +280,7 @@ resource "google_compute_instance" "rmm" {
     rw-accept-eula          = var.accept_eula ? "yes" : "no"
     rw-admin-secret         = google_secret_manager_secret.admin_password.secret_id
     rw-sakey-secret         = var.create_autoprovision_sa ? google_secret_manager_secret.autoprovision_key[0].secret_id : ""
+    rw-clouduser-projects   = join(",", sort(tolist(local.ap_projects))) # one RackWare cloud user per target project
     rw-ntp                  = "metadata.google.internal"
   }
 

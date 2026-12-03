@@ -167,7 +167,7 @@ save_license_request() {
 
 show_info() {
   have_state || die "No deployment found in this folder. Run: bash deploy.sh"
-  local lic key
+  local lic key cu
   say "RackWare RMM - $(tfo instance_name)  (project $(tfo project_id), zone $(tfo zone))"
   if [ -n "$(tfo public_ip)" ]; then
     echo "  Web console : $(tfo gui_url)   (user: admin; accept the self-signed certificate)"
@@ -192,8 +192,13 @@ show_info() {
     echo "  Target projects : $(terraform output -json autoprovision_projects 2>/dev/null | tr -d '[]"' | sed 's/,/, /g')"
     if [ "$key" = "$(tfo autoprovision_key_path_on_rmm)" ]; then
       echo "  Key on the RMM  : $key"
-      echo "  After licensing, in the RMM web console: Configuration > Clouduser > Add (one per target project)"
-      echo "     Cloud Provider: Google   GCP Service File: File path on RMM = $key   Project ID: <target project>"
+      cu="$(guest_attr clouduser)"
+      case "$cu" in
+        added:*) echo "  Cloud user(s)   : ${cu#added: }  - added automatically; use this name in RackWare" ;;
+        *) echo "  Cloud user(s)   : added automatically within 2 minutes after the license is applied"
+           echo "                    (check with: bash deploy.sh info). If missing 5 minutes after licensing, add it in the"
+           echo "                    web console: Configuration > Clouduser > Add, Google, File path on RMM = $key" ;;
+      esac
     else
       warn "The service-account key is not on the RMM yet (see the messages above)."
     fi
